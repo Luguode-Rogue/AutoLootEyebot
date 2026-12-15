@@ -12,6 +12,10 @@
 
 自定义地址和内存布局仍限定在经典版。NG 和 AE 不受支持。CommonLibF4 静态链接，无需单独安装该库。
 
+## 搬尸回弹修复（源码，未包含在上方 1.4.5 安装包中）
+
+需要经典版 Address Library 的 version-1-10-163-0.bin。首次物理更新后，若已到达过目标的尸体躯干回到原位，插件会按原姿态整体平移该尸体的布娃娃刚体。沿用原有两次整批观察，不增加逐具等待。AutoLootEyebot-batch.log 的 correction 记录处理原因，submittedBodies 表示提交给引擎的刚体数。是否到位仍以最终引用和躯干位置判断，实际交互由玩家验收。
+
 ## 从源码构建
 
 使用带 C++23 支持的 MSVC x64、Windows SDK、xmake 3.x 和 PowerShell 7.4 或更新版。首次配置需要下载依赖。克隆 commonlibf4 分支后，在仓库根目录初始化固定版本的子模块。

@@ -52,6 +52,7 @@ struct Entry {
     bool kept=false;
     bool detached=false, bound=false, added=false, rebound=false;
     const char* physics="kept";
+    BodyShift correction;
 };
 // Only numeric evidence survives between main-thread tasks. The VM owns references.
 struct Snapshot {
@@ -374,7 +375,19 @@ struct Inspect final {
             refs.Get(&r,i);
             bool valid=liveRef(r) && r->formID==row.id && r->formType==kFormType_ACHR && dead(r);
             Sample now=valid?readPose(r):Sample{};
-            if(pass==1) row.first=now;
+            if(pass==1) {
+                row.first=now;
+                // The immediate sample includes our scene-node writes. Only the
+                // following physics tick can reveal a ragdoll still at its source.
+                if(valid && sameWorld(r->parentCell) && !row.kept && row.rebound &&
+                   row.before.kind==2 && now.kind==2 && !withinReach(now.body,report.center) &&
+                   withinReach(now.body,row.before.body) && withinReach(row.immediate.body,report.center)) {
+                    GraphLease lease(r);
+                    const float from[]{now.body.x,now.body.y,now.body.z};
+                    const float to[]{row.goal.x,row.goal.y,row.goal.z};
+                    row.correction=lease.valid ? ShiftRagdoll(lease.ptr,r->parentCell,from,to) : BodyShift{"no-manager"};
+                }
+            }
             const char* state="invalid";
             if(row.kept) ++counts[2];
             auto cell=valid?r->parentCell:nullptr;
@@ -394,6 +407,7 @@ struct Inspect final {
             if(f) {
                 fprintf(f,"%08X %s kept=%d target=%.1f,%.1f,%.1f",row.id,state,row.kept,row.goal.x,row.goal.y,row.goal.z);
                 fprintf(f," physics=%s remove=%d bind=%d add=%d",row.physics,row.detached,row.bound,row.added);
+                fprintf(f," correction=%s submittedBodies=%u",row.correction.status,row.correction.submitted);
                 fprintf(f," scope=%s refXY=%.1f bodyXY=%.1f",row.before.cell==report.area?"cell":
                     row.refDistance<=report.corpseRadius?"radius":"pose",row.refDistance,row.bodyDistance);
                 writeSample(f,"before",row.before);
