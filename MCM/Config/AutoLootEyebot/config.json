@@ -1,0 +1,90 @@
+{
+    "minMcmVersion": 4,
+    "modName": "AutoLootEyebot",
+    "displayName": "$ALE_Title",
+    "pluginRequirements": [
+        "AutoLootEyebot.esp"
+    ],
+    "content": [
+        {
+            "type": "section",
+            "text": "$ALE_Area"
+        },
+        {
+            "type": "slider",
+            "id": "fCorpseRadius:Gather",
+            "text": "$ALE_Radius",
+            "help": "$ALE_RadiusHelp",
+            "valueOptions": {
+                "sourceType": "ModSettingFloat",
+                "min": 500,
+                "max": 16000,
+                "step": 100
+            }
+        },
+        {
+            "type": "section",
+            "text": "$ALE_Keys"
+        },
+        {
+            "type": "hotkey",
+            "id": "ALE_OpenMenu",
+            "text": "$ALE_Menu",
+            "help": "$ALE_MenuHelp",
+            "valueOptions": {
+                "allowModifierKeys": true
+            }
+        },
+        {
+            "type": "hotkey",
+            "id": "ALE_QuickArrange",
+            "text": "$ALE_Bodies",
+            "help": "$ALE_BodiesHelp",
+            "valueOptions": {
+                "allowModifierKeys": true
+            }
+        },
+        {
+            "type": "hotkey",
+            "id": "ALE_QuickCollect",
+            "text": "$ALE_Loot",
+            "help": "$ALE_LootHelp",
+            "valueOptions": {
+                "allowModifierKeys": true
+            }
+        },
+        {
+            "type": "hotkey",
+            "id": "ALE_QuickStorage",
+            "text": "$ALE_Storage",
+            "help": "$ALE_StorageHelp",
+            "valueOptions": {
+                "allowModifierKeys": true
+            }
+        },
+        {
+            "type": "section",
+            "text": "$ALE_Tools"
+        },
+        {
+            "type": "button",
+            "text": "$ALE_Remote",
+            "help": "$ALE_RemoteHelp",
+            "action": {
+                "type": "CallFunction",
+                "form": "AutoLootEyebot.esp|805",
+                "function": "GiveRemote"
+            }
+        },
+        {
+            "type": "button",
+            "text": "$ALE_Report",
+            "help": "$ALE_ReportHelp",
+            "action": {
+                "type": "CallFunction",
+                "form": "AutoLootEyebot.esp|805",
+                "function": "ShowCollectionReport"
+            }
+        }
+    ]
+}

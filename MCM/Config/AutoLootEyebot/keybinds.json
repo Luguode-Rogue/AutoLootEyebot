@@ -1,0 +1,41 @@
+{
+    "modName": "AutoLootEyebot",
+    "keybinds": [
+        {
+            "id": "ALE_OpenMenu",
+            "desc": "$ALE_Menu",
+            "action": {
+                "type": "CallFunction",
+                "form": "AutoLootEyebot.esp|805",
+                "function": "OpenMenu"
+            }
+        },
+        {
+            "id": "ALE_QuickArrange",
+            "desc": "$ALE_Bodies",
+            "action": {
+                "type": "CallFunction",
+                "form": "AutoLootEyebot.esp|805",
+                "function": "QuickArrange"
+            }
+        },
+        {
+            "id": "ALE_QuickCollect",
+            "desc": "$ALE_Loot",
+            "action": {
+                "type": "CallFunction",
+                "form": "AutoLootEyebot.esp|805",
+                "function": "QuickCollect"
+            }
+        },
+        {
+            "id": "ALE_QuickStorage",
+            "desc": "$ALE_Storage",
+            "action": {
+                "type": "CallFunction",
+                "form": "AutoLootEyebot.esp|805",
+                "function": "QuickStorage"
+            }
+        }
+    ]
+}
