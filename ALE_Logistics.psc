@@ -24,6 +24,7 @@ ObjectReference[] localCache
 ObjectReference[] pending
 ObjectReference[] manualQueue
 ObjectReference[] deferred
+ObjectReference[] manualDeferred
 ObjectReference[] working
 bool workingManual
 int workIndex
@@ -78,6 +79,9 @@ Function BeginSession()
         working = new ObjectReference[0]
         deferred = new ObjectReference[0]
     endif
+    if manualDeferred == None
+        manualDeferred = new ObjectReference[0]
+    endif
     ; A saved Papyrus stack resumes its current source, then yields to
     ; the new session. Preserve the remaining references and their mode.
     if working.Length > 0
@@ -120,7 +124,7 @@ Event OnTimer(int timerID)
         StartTimer(1.0, 101)
         return
     endif
-    Stage("=== ALE 1.4.4 load lootRadius=2048 ===")
+    Stage("=== ALE 1.4.5 load lootRadius=2048 ===")
     if F4SE.GetPluginVersion("ALE_Batch") < 6
         Stage("ERROR ALE_Batch.dll unavailable")
         Debug.MessageBox("眼球机批处理插件 ALE_Batch.dll 未加载，收集未启动。需要 F4SE 和 Fallout 4 1.10.163。")
@@ -376,16 +380,26 @@ Function CheckPlayerCell(int epoch)
         while k > 0
             k -= 1
             ObjectReference waiting = retryLater[k]
+            int requested = manualDeferred.Find(waiting)
             if waiting && !waiting.IsDeleted()
                 Cell source = waiting.GetParentCell()
                 if source && source.IsLoaded() && (!(waiting.GetBaseObject() as Flora) || waiting.Is3DLoaded())
-                    if pending.Find(waiting) < 0
+                    if requested >= 0
+                        manualDeferred.Remove(requested)
+                        if manualQueue.Find(waiting) < 0
+                            manualQueue.Add(waiting)
+                        endif
+                        manualRequested = true
+                    elseif pending.Find(waiting) < 0
                         pending.Add(waiting)
                     endif
                 elseif deferred.Find(waiting) < 0
                     deferred.Add(waiting)
                 endif
             else
+                if requested >= 0
+                    manualDeferred.Remove(requested)
+                endif
                 Stage("deferred source no longer available " + waiting)
             endif
         endwhile
@@ -441,9 +455,6 @@ Function DrainCollection(int epoch)
     endif
     working = targets
     workingManual = manual
-    if vendors == None && targets.Length
-        IndexVendors()
-    endif
     cachedPlace = None
     int i = workIndex
     int total = 0
@@ -471,9 +482,7 @@ Function DrainCollection(int epoch)
             if !target || target == bin || target == player || target.IsDeleted() || target.IsDisabled() || target.GetContainer()
                 skipped += 1
             elseif !live || !target.GetParentCell()
-                if deferred.Find(target) < 0
-                    deferred.Add(target)
-                endif
+                DeferSource(target, manual)
                 held += 1
             elseif !manual && (InReach(target, live))
                 returned += 1
@@ -485,15 +494,17 @@ Function DrainCollection(int epoch)
             else
                 sourceFailed = false
                 sourceEmpty = false
-                int deliveredCount = Collect(target)
+                Form sourceBase = target.GetBaseObject()
+                int deliveredCount = Collect(target, sourceBase)
                 total += deliveredCount
+                if deliveredCount > 0
+                    Stage("deposit manual=" + manual + " source=" + target + " base=" + sourceBase + " count=" + deliveredCount)
+                endif
                 if sourceFailed
                     failures += 1
                     Stage("collect failed source=" + target)
                     if !target.GetParentCell() || !target.GetParentCell().IsLoaded() || ((target.GetBaseObject() as Flora) && !target.Is3DLoaded() && !GardenOfEden2.IsHarvested(target))
-                        if deferred.Find(target) < 0
-                            deferred.Add(target)
-                        endif
+                        DeferSource(target, manual)
                         held += 1
                     endif
                 elseif sourceEmpty
@@ -517,6 +528,15 @@ Function DrainCollection(int epoch)
         Debug.Notification("入库 " + total + " 件，跳过 " + skipped + "，空 " + empty + "，待处理 " + held + "，失败 " + failures)
     elseif failures > 0
         Debug.Notification("眼球机有 " + failures + " 个来源收集失败，请查看日志")
+    endif
+EndFunction
+
+Function DeferSource(ObjectReference target, bool manual)
+    if manual && manualDeferred.Find(target) < 0
+        manualDeferred.Add(target)
+    endif
+    if deferred.Find(target) < 0
+        deferred.Add(target)
     endif
 EndFunction
 
@@ -728,7 +748,7 @@ bool Function Portable(Form item)
     return (item as Book) || (item as MiscObject) || (item as Potion) || (item as Key) || (item as Holotape) || (item as ObjectMod) || (item as Ingredient)
 EndFunction
 
-int Function Collect(ObjectReference target)
+int Function Collect(ObjectReference target, Form base)
     Actor body = target as Actor
     if body && !body.IsDead()
         return 0
@@ -739,15 +759,20 @@ int Function Collect(ObjectReference target)
     if body
         return EmptyInventory(body)
     endif
-    Form base = target.GetBaseObject()
     if base as Container
         if target.IsQuestItem()
             return 0
         endif
-        if denied.Find(target) >= 0 || target.IsLocked() || Infrastructure(target, base) || Trapped(target)
+        if denied.Find(target) >= 0 || target.IsLocked() || Trapped(target)
             return 0
         endif
         if InSettlement(target) && allowed.Find(target) < 0
+            return 0
+        endif
+        if vendors == None
+            IndexVendors()
+        endif
+        if Infrastructure(target, base) || target.IsLocked() || GardenOfEden.IsCrimeToActivate(target)
             return 0
         endif
         return EmptyInventory(target)
@@ -793,7 +818,7 @@ EndFunction
 
 ; Inspect all instances before a single engine-managed transfer. RemoveItem
 ; selects by base form, so a mixed group must not include a protected stack.
-int Function MoveInventoryItem(ObjectReference source, Form item, int quantity, bool partial = false)
+int Function MoveInventoryItem(ObjectReference source, Form item, int quantity, bool partial = false, int reserve = 0)
     int formID = item.GetFormID()
     int[] indices = GardenOfEden.GetItemIndexesByFormID(source, formID)
     int i = indices.Length
@@ -824,7 +849,7 @@ int Function MoveInventoryItem(ObjectReference source, Form item, int quantity, 
     if body && body != player && !body.IsDead()
         return 0
     endif
-    int available = source.GetItemCount(item)
+    int available = source.GetItemCount(item) - reserve
     if available < quantity
         quantity = available
     endif
@@ -875,6 +900,107 @@ int Function EmptyInventory(ObjectReference source)
     return total
 EndFunction
 
+; Horizon 1.9.4 Script_Z_ItemPackForm.OutputForm. Plugin-local IDs only.
+; A consumed pack is an intermediate token, never move it before its script runs.
+Form Function PackOutput(Form item)
+    int localID = item.GetFormID() % 16777216
+    int outputID = 0
+    if localID == 0x122349 ; APack_Gather_CropsCarrot
+        outputID = 0x12228B
+    elseif localID == 0x122353 ; APack_Gather_CropsCorn
+        outputID = 0x12228A
+    elseif localID == 0x122354 ; APack_Gather_CropsGourd
+        outputID = 0x122293
+    elseif localID == 0x122355 ; APack_Gather_CropsMelon
+        outputID = 0x122294
+    elseif localID == 0x122357 ; APack_Gather_CropsTato
+        outputID = 0x12228C
+    elseif localID == 0x122358 ; APack_Gather_CropsTarberry
+        outputID = 0x122296
+    elseif localID == 0x122359 ; APack_Gather_CropsRazorgrain
+        outputID = 0x122295
+    elseif localID == 0x12235A ; APack_Gather_CropsMutfruit
+        outputID = 0x12228D
+    elseif localID == 0x122375 ; APack_Gather_WildCarrot
+        outputID = 0x122298
+    elseif localID == 0x122376 ; APack_Gather_WildCorn
+        outputID = 0x122297
+    elseif localID == 0x122377 ; APack_Gather_WildGourd
+        outputID = 0x1222A5
+    elseif localID == 0x122378 ; APack_Gather_WildMelon
+        outputID = 0x1222A4
+    elseif localID == 0x122379 ; APack_Gather_WildMutfruit
+        outputID = 0x12229A
+    elseif localID == 0x12237A ; APack_Gather_WildRazorgrain
+        outputID = 0x12229C
+    elseif localID == 0x12237B ; APack_Gather_WildTarberry
+        outputID = 0x1222A6
+    elseif localID == 0x12237C ; APack_Gather_WildTato
+        outputID = 0x1222A2
+    elseif localID == 0x12238D ; APack_Gather_WildAsh
+        outputID = 0x1222AC
+    elseif localID == 0x12238E ; APack_Gather_WildBloodleaf
+        outputID = 0x1222A3
+    elseif localID == 0x12238F ; APack_Gather_WildBrain
+        outputID = 0x1222A9
+    elseif localID == 0x122390 ; APack_Gather_WildGlowing
+        outputID = 0x1222AB
+    elseif localID == 0x122391 ; APack_Gather_WildFern
+        outputID = 0x1222AD
+    elseif localID == 0x122392 ; APack_Gather_WildHubflower
+        outputID = 0x1222A7
+    elseif localID == 0x122393 ; APack_Gather_WildSilt
+        outputID = 0x1222A8
+    elseif localID == 0x122394 ; APack_Gather_WildCave
+        outputID = 0x1222AA
+    else
+        return item
+    endif
+    if Game.GetFormFromFile(localID, "Z_Horizon.esp") != item
+        return item
+    endif
+    return Game.GetFormFromFile(outputID, "Z_Horizon.esp")
+EndFunction
+
+; Walk each list once. Never roll a second copy of a randomized yield.
+Form[] Function HarvestProducts(Form crop)
+    Form[] todo = new Form[0]
+    Form[] products = new Form[0]
+    todo.Add(crop)
+    bool horizon = Game.IsPluginInstalled("Z_Horizon.esp")
+    int i = 0
+    while i < todo.Length
+        Form node = todo[i]
+        i += 1
+        if node as LeveledItem
+            Form[] entries = GardenOfEden2.GetLeveledListForms(node)
+            int j = entries.Length
+            while j > 0
+                j -= 1
+                if entries[j] && todo.Find(entries[j]) < 0
+                    todo.Add(entries[j])
+                endif
+            endwhile
+        else
+            Form output = node
+            if horizon && (node as MiscObject)
+                output = PackOutput(node)
+            endif
+            if !output
+                Stage("missing harvest output pack=" + node)
+                return None
+            elseif output != node
+                if todo.Find(output) < 0
+                    todo.Add(output)
+                endif
+            elseif Portable(node)
+                products.Add(node)
+            endif
+        endif
+    endwhile
+    return products
+EndFunction
+
 int Function Harvest(ObjectReference plant, Flora base)
     if GardenOfEden2.IsHarvested(plant)
         return 0
@@ -885,26 +1011,58 @@ int Function Harvest(ObjectReference plant, Flora base)
         Stage("harvest missing produce plant=" + plant + " base=" + base)
         return 0
     endif
-    int count = player.GetItemCount(crop)
-    bool accepted = plant.Activate(player)
-    int gained = player.GetItemCount(crop) - count
-    int polls = 0
-    while gained <= 0 && polls < 6 && (accepted || GardenOfEden2.IsHarvested(plant))
-        Utility.Wait(0.10)
-        gained = player.GetItemCount(crop) - count
-        polls += 1
-    endwhile
-    if gained <= 0
+    Form[] products = HarvestProducts(crop)
+    if !products || products.Length == 0
         sourceFailed = true
-        Stage("harvest no yield plant=" + plant + " crop=" + crop + " activated=" + accepted + " harvested=" + GardenOfEden2.IsHarvested(plant) + " loaded=" + plant.Is3DLoaded() + " polls=" + polls)
+        Stage("harvest unresolved plant=" + plant + " crop=" + crop)
         return 0
     endif
-    int moved = MoveInventoryItem(player, crop, gained)
-    if moved < gained
-        sourceFailed = true
-        Stage("harvest still in player inventory " + plant + " quantity=" + (gained - moved))
+    int[] baseline = new int[0]
+    int i = 0
+    while i < products.Length
+        baseline.Add(player.GetItemCount(products[i]))
+        i += 1
+    endwhile
+    if GardenOfEden2.IsHarvested(plant) || plant.IsActivationBlocked() || plant.IsQuestItem() || GardenOfEden.IsCrimeToActivate(plant)
+        return 0
     endif
-    return moved
+    bool accepted = plant.Activate(player)
+    int polls = 0
+    bool received = false
+    bool waiting = true
+    while waiting
+        i = 0
+        while i < products.Length && !received
+            received = player.GetItemCount(products[i]) > baseline[i]
+            i += 1
+        endwhile
+        waiting = !received && polls < 10 && (accepted || GardenOfEden2.IsHarvested(plant))
+        if waiting
+            Utility.Wait(0.10)
+            polls += 1
+        endif
+    endwhile
+    if !received
+        sourceFailed = true
+        Stage("harvest no yield plant=" + plant + " crop=" + crop + " candidates=" + products.Length + " activated=" + accepted + " harvested=" + GardenOfEden2.IsHarvested(plant) + " polls=" + polls)
+        return 0
+    endif
+    int total = 0
+    i = 0
+    while i < products.Length
+        Form item = products[i]
+        int gained = player.GetItemCount(item) - baseline[i]
+        if gained > 0
+            int moved = MoveInventoryItem(player, item, gained, false, baseline[i])
+            total += moved
+            Stage("harvest plant=" + plant + " item=" + item + " gained=" + gained + " stored=" + moved)
+            if moved < gained
+                sourceFailed = true
+            endif
+        endif
+        i += 1
+    endwhile
+    return total
 EndFunction
 
 int arrangementID
@@ -1087,4 +1245,3 @@ Function RunBatch(Cell area, int request)
     lastBodies = "发现 " + moved.Length + " 具，躯干和引用到位 " + stable[0] + " 具，当前身边 " + stable[1] + " 具，未确认 " + (moved.Length - stable[0]) + " 具"
     Debug.Notification(lastBodies)
 EndFunction
-

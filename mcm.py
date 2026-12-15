@@ -69,4 +69,4 @@ for i,code in enumerate(("cn","en","ru")):
     with zipfile.ZipFile(out.parent/f"ALE-MCM-{code}.zip","w",zipfile.ZIP_DEFLATED) as package:
         for file, data in files.items():
             package.writestr((base/file).as_posix(),render(data,i))
-(out/"meta.ini").write_text("[General]\ngameName=Fallout4\nmodid=0\nversion=1.4.4\ncategory=\"-1,\"\ninstallationFile=AutoLootEyebot-1.4.4\nnotes=Area collection + nearby bodies\n",encoding="utf-8")
+(out/"meta.ini").write_text("[General]\ngameName=Fallout4\nmodid=0\nversion=1.4.5\ncategory=\"-1,\"\ninstallationFile=AutoLootEyebot-1.4.5\nnotes=Area collection + nearby bodies\n",encoding="utf-8")

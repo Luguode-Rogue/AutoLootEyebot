@@ -1,6 +1,5 @@
 #include "f4se_common/f4se_version.h"
-#include "f4se/PluginAPI.h"
-#include "f4se/GameThreads.h"
+#include "../VMBridge.h"
 #include "f4se/GameReferences.h"
 #include "f4se/GameHandle.h"
 #include "f4se/NiNodes.h"
@@ -13,7 +12,7 @@
 using Refs = VMArray<TESObjectREFR*>;
 using Cells = VMArray<TESObjectCELL*>;
 using Actors = VMArray<Actor*>;
-static F4SETaskInterface* tasks;
+
 static bool lootType(UInt32 kind) {
     switch (kind) {
     case kFormType_NPC_: case kFormType_CONT: case kFormType_FLOR:
@@ -116,10 +115,10 @@ static void shiftPose(NiAVObject* obj,const NiPoint3& delta) {
 static void transport(TESObjectREFR* ref,TESObjectCELL* here,Entry& row) {
     using World=void*(*)(TESObjectCELL*);
     struct Binding { void* world; bool visited; };
-    static RelocAddr<World> world(0x003B49A0);
-    static RelocAddr<void(*)(void*,bool*)> removeGraph(0x00DD5310);
-    static RelocAddr<void(*)(void*,Binding*)> bindGraph(0x00D643B0);
-    static RelocAddr<void(*)(void*,bool*)> addGraph(0x00D64280);
+    static const auto world = reinterpret_cast<World>(ExecutableBase() + 0x003B49A0);
+    static const auto removeGraph = reinterpret_cast<void(*)(void*,bool*)>(ExecutableBase() + 0x00DD5310);
+    static const auto bindGraph = reinterpret_cast<void(*)(void*,Binding*)>(ExecutableBase() + 0x00D643B0);
+    static const auto addGraph = reinterpret_cast<void(*)(void*,bool*)>(ExecutableBase() + 0x00D64280);
     auto move=[&]() {
         NiPoint3 rot=ref->rot, point=row.goal;
         UInt32 handle=*g_invalidRefHandle;
@@ -166,7 +165,7 @@ static void writeSample(FILE* f,const char* label,const Sample& s) {
         label,s.cell,s.kind,s.ref.x,s.ref.y,s.ref.z,s.root.x,s.root.y,s.root.z,s.body.x,s.body.y,s.body.z);
 }
 // VM arrays retain handles, never borrowed reference pointers, across the task boundary.
-struct Gather final : ITaskDelegate {
+struct Gather final {
     UInt32 stack;
     Cells grid;
     Actors extra;
@@ -199,7 +198,7 @@ struct Gather final : ITaskDelegate {
             }
         }
     }
-    void Run() override {
+    void Run() {
         if (!*g_gameVM || !(*g_gameVM)->m_virtualMachine) return;
         auto vm = (*g_gameVM)->m_virtualMachine;
         if (!vm->HasStack(stack)) return;
@@ -327,19 +326,19 @@ struct Gather final : ITaskDelegate {
     }
 };
 static bool gather(VirtualMachine* vm, UInt32 stack, StaticFunctionTag*, Cells cells, Actors actors, UInt32 origin, UInt32 batch, Points coords) {
-    tasks->AddTask(new Gather(stack,cells,actors,origin,batch,coords));
+    Submit(new Gather(stack,cells,actors,origin,batch,coords));
     return true;
 }
 static bool nearby(VirtualMachine*, UInt32 stack, StaticFunctionTag*, Cells cells, UInt32 origin,
                    float x,float y,float sx,float sy) {
-    tasks->AddTask(new Gather(stack,cells,origin,x,y,sx,sy));
+    Submit(new Gather(stack,cells,origin,x,y,sx,sy));
     return true;
 }
-struct Inspect final : ITaskDelegate {
+struct Inspect final {
     UInt32 stack,batch,pass;
     Refs refs;
     Inspect(UInt32 s, Refs& r, UInt32 seq, UInt32 phase):stack(s),batch(seq),pass(phase),refs(r){}
-    void Run() override {
+    void Run() {
         if(!*g_gameVM || !(*g_gameVM)->m_virtualMachine) return;
         auto vm=(*g_gameVM)->m_virtualMachine;
         if(!vm->HasStack(stack)) return;
@@ -415,26 +414,12 @@ struct Inspect final : ITaskDelegate {
     }
 };
 static bool inspect(VirtualMachine*,UInt32 stack,StaticFunctionTag*,Refs refs,UInt32 batch,UInt32 pass) {
-    tasks->AddTask(new Inspect(stack,refs,batch,pass));
+    Submit(new Inspect(stack,refs,batch,pass));
     return true;
 }
-static bool bindBatch(VirtualMachine* vm) {
+bool BindFunctions(VirtualMachine* vm) {
     vm->RegisterFunction(new LatentNativeFunction6<StaticFunctionTag,Refs,Cells,UInt32,float,float,float,float>("Nearby","ALE_Batch",nearby,vm));
     vm->RegisterFunction(new LatentNativeFunction5<StaticFunctionTag,Refs,Cells,Actors,UInt32,UInt32,Points>("Gather","ALE_Batch",gather,vm));
     vm->RegisterFunction(new LatentNativeFunction3<StaticFunctionTag,Indexes,Refs,UInt32,UInt32>("Inspect","ALE_Batch",inspect,vm));
     return true;
 }
-extern "C" __declspec(dllexport) bool F4SEPlugin_Query(const F4SEInterface* api, PluginInfo* info) {
-    info->infoVersion=PluginInfo::kInfoVersion;
-    info->name="ALE_Batch";
-    info->version=6;
-    return !api->isEditor && api->runtimeVersion==RUNTIME_VERSION_1_10_163;
-}
-extern "C" __declspec(dllexport) bool F4SEPlugin_Load(const F4SEInterface* api) {
-    tasks=static_cast<F4SETaskInterface*>(api->QueryInterface(kInterface_Task));
-    auto pap=static_cast<F4SEPapyrusInterface*>(api->QueryInterface(kInterface_Papyrus));
-    return tasks && pap && pap->Register(bindBatch);
-}
-
-
-
