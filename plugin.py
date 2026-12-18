@@ -51,13 +51,13 @@ def remote_effect():
                   sub(b"VMAD", vmad) + sub(b"DATA", bytes(data)) +
                   sub(b"SNDD") + sub(b"DNAM", "打开眼球机后勤菜单"))
 
-def remote_item():
-    return record(b"ALCH", 0x1000808, sub(b"EDID", "ALE_Remote") +
+def remote_item(fid=0x1000808, name="ALE_Remote", description="使用后关闭哔哔小子，打开眼球机后勤菜单。可重复使用。"):
+    return record(b"ALCH", fid, sub(b"EDID", name) +
                   sub(b"OBND", struct.pack("<6h", -6, -13, 0, 6, 5, 23)) +
                   sub(b"PTRN", u32(0x21A158)) + sub(b"FULL", "眼球机遥控器") +
                   sub(b"KSIZ", u32(1)) + sub(b"KWDA", u32(0x1CC46A)) +
                   sub(b"MODL", r"Props\StealthBoy01.nif") +
-                  sub(b"DESC", "使用后关闭哔哔小子，打开眼球机后勤菜单。可重复使用。") +
+                  sub(b"DESC", description) +
                   sub(b"DATA", bytes(4)) + sub(b"ENIT", struct.pack("<5I", 0, 3, 0, 0, 0)) +
                   sub(b"DNAM", bytes(1)) + sub(b"EFID", u32(0x1000809)) + sub(b"EFIT", bytes(12)))
 
@@ -65,6 +65,27 @@ def message(fid, name, title, buttons):
     body = sub(b"EDID", name) + sub(b"DESC", title)
     body += sub(b"INAM", u32(0)) + sub(b"DNAM", u32(1))
     return record(b"MESG", fid, body + b"".join(sub(b"ITXT", b) for b in buttons))
+
+def door_quest():
+    # Fallout4.esm CZ uses QSTA -> ALCS with the same collection and reference ID.
+    # Optional, initially empty collection like WorkshopParent. Start on demand.
+    return record(b"QUST", 0x100080A, sub(b"EDID", "ALE_DoorGuide") +
+                  sub(b"FULL", "眼球机 · 区域出入口") +
+                  sub(b"DNAM", struct.pack("<HBBII", 0, 10, 0, 0, 6)) + sub(b"NEXT") +
+                  sub(b"QOBJ", struct.pack("<H", 10)) + sub(b"FNAM", u32(0)) +
+                  sub(b"NNAM", "查看附近可切换场景的门") + sub(b"QSTA", bytes(12)) +
+                  sub(b"ANAM", u32(1)) + sub(b"ALCS", u32(0)) + sub(b"ALMI", bytes(1)) +
+                  sub(b"ALST", u32(0)) + sub(b"ALID", "Doors") + sub(b"FNAM", u32(2)) +
+                  sub(b"VTCK", u32(0)) + sub(b"ALED"))
+
+def guide_shader(esm, source, name, fid):
+    # Separate effects so Stop never removes a vanilla detection effect.
+    key = sub(b"EDID", source)
+    pos = esm.find(key)
+    if pos < 24 or esm[pos-24:pos-20] != b"EFSH":
+        raise ValueError("Missing shader " + source)
+    size = struct.unpack_from("<I", esm, pos-20)[0]
+    return record(b"EFSH", fid, sub(b"EDID", name) + esm[pos+len(key):pos+size])
 
 def build(esm, out):
     cell_id = 0x1000800
@@ -82,10 +103,24 @@ def build(esm, out):
                    ["查看仓库", "收集当前区域物资", "整理当前区域尸体", "更多功能", "关闭"])
     options = message(0x1000807, "ALE_Options", "眼球机 · 更多功能",
                       ["禁止收集指定容器", "允许收集指定容器", "返回"])
-    header = record(b"TES4", 0, sub(b"HEDR", struct.pack("<fII", 1.0, 18, 0x80A)) +
+    menu += message(0x100080D, "ALE_Main_EN", "Eyebot · Logistics",
+                    ["Open storage", "Collect nearby loot", "Gather nearby bodies", "More options", "Close"])
+    options += message(0x100080E, "ALE_Options_EN", "Eyebot · More options",
+                       ["Exclude targeted container", "Allow collection from targeted container", "Back"])
+    menu += message(0x100080F, "ALE_Main_RU", "Глазобот · Управление",
+                    ["Открыть хранилище", "Собрать предметы поблизости", "Собрать тела поблизости", "Другие действия", "Закрыть"])
+    options += message(0x1000810, "ALE_Options_RU", "Глазобот · Другие действия",
+                       ["Исключить выбранный контейнер", "Разрешить сбор из выбранного контейнера", "Назад"])
+    header = record(b"TES4", 0, sub(b"HEDR", struct.pack("<fII", 1.0, 29, 0x814)) +
                     sub(b"CNAM", "AutoLootEyebot") + sub(b"MAST", "Fallout4.esm") + sub(b"DATA", bytes(8)))
     plugin = (header + group(b"MGEF", 0, remote_effect()) + group(b"CONT", 0, warehouse(esm)) +
-              group(b"ALCH", 0, remote_item()) + cells + group(b"QUST", 0, quest) + group(b"MESG", 0, menu+options))
+              group(b"ALCH", 0, remote_item() +
+                    remote_item(0x1000811, "ALE_DescCN") +
+                    remote_item(0x1000812, "ALE_DescEN", "Use this remote and close the Pip-Boy to open the Eyebot menu. Reusable.") +
+                    remote_item(0x1000813, "ALE_DescRU", "Используйте пульт и закройте Пип-бой, чтобы открыть меню глазобота. Пульт многоразовый.")) + cells + group(b"QUST", 0, quest + door_quest()) +
+              group(b"EFSH", 0, guide_shader(esm, "DetectLifePATargetFXS", "ALE_LockFX", 0x100080B) +
+                    guide_shader(esm, "DetectLifeFXS", "ALE_DoorFX", 0x100080C)) +
+              group(b"MESG", 0, menu+options))
     (out/"AutoLootEyebot.esp").write_bytes(plugin)
     (out/"Seq").mkdir(exist_ok=True)
     (out/"Seq/AutoLootEyebot.seq").write_bytes(u32(0x1000805))

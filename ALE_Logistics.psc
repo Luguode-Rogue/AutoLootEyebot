@@ -21,21 +21,107 @@ Reach lastReach
 float refreshAt
 float sampledAt
 ObjectReference[] localCache
+; 103 owns pending. After publication 104 takes the entire array, never a prefix.
 ObjectReference[] pending
+ObjectReference[] published
+ObjectReference[] pausedAuto
+ObjectReference[] retryManual
+bool retryDue
 ObjectReference[] manualQueue
 ObjectReference[] deferred
 ObjectReference[] manualDeferred
 ObjectReference[] working
 bool workingManual
 int workIndex
+bool scanning
+int batchItems
 bool transferring
 ObjectReference[] gatheredBodies
 bool sourceFailed
 bool sourceEmpty
 string lastAuto
+string lastAutoEN
+string lastAutoRU
+string lastHarvestFailure
+string lastHarvestFailureEN
+string lastHarvestFailureRU
+; Only DrainCollection owns a harvest. Register inventory filters for this plant alone.
+ObjectReference harvestPlant
+Form[] harvestPacks
+Form[] harvestWatch
+int[] harvestAdded
+int[] harvestExternal
+int harvestEvents
 string lastBodies
+string lastBodiesEN
+string lastBodiesRU
 bool manualRequested
 int generation
+
+int uiLanguage
+
+string Function TextFor(string cn, string en, string ru)
+    if uiLanguage == 1
+        return en
+    elseif uiLanguage == 2
+        return ru
+    endif
+    return cn
+EndFunction
+
+string Function ReportText(string cn, string en, string ru)
+    ; Pre-1.5.6 saves have only the original report.
+    if en == "" && ru == ""
+        return cn
+    endif
+    return TextFor(cn, en, ru)
+EndFunction
+
+Function UseChinese()
+    SetLanguage(0)
+EndFunction
+
+Function UseEnglish()
+    SetLanguage(1)
+EndFunction
+
+Function UseRussian()
+    SetLanguage(2)
+EndFunction
+
+Function SetLanguage(int choice)
+    MCM.SetModSettingInt("AutoLootEyebot", "iLanguage:Main", choice)
+    if MCM.GetModSettingInt("AutoLootEyebot", "iLanguage:Main") != choice
+        Debug.Notification(TextFor("功能语言保存失败，请检查 MCM", "Cannot save language. Check MCM.", "Не удалось сохранить язык. Проверьте MCM."))
+        return
+    endif
+    if ApplyLanguage(choice)
+        Debug.Notification(TextFor("眼球机功能语言已切换为中文", "Eyebot language set to English", "Язык глазобота изменён на русский"))
+    endif
+EndFunction
+
+bool Function ApplyLanguage(int choice)
+    int menuID = 0x806
+    if choice == 1
+        menuID = 0x80D
+    elseif choice == 2
+        menuID = 0x80F
+    elseif choice != 0
+        Debug.Notification("AutoLootEyebot MCM iLanguage:Main = " + choice + " (0-2)")
+        return false
+    endif
+    Message selectedMenu = Game.GetFormFromFile(menuID, "AutoLootEyebot.esp") as Message
+    Message selectedOptions = Game.GetFormFromFile(menuID + 1, "AutoLootEyebot.esp") as Message
+    if !selectedMenu || !selectedOptions || F4SE.GetPluginVersion("ALE_Batch") < 12 || !ALE_Batch.ApplyLabels(choice)
+        Stage("ERROR missing language forms or ALE_Batch v12, language=" + choice)
+        Debug.Notification(TextFor("无法应用语言，请检查眼球机 ESP 和 DLL", "Cannot apply language. Check Eyebot ESP and DLL.", "Не удалось применить язык. Проверьте ESP и DLL глазобота."))
+        return false
+    endif
+    mainMenu = selectedMenu
+    options = selectedOptions
+    uiLanguage = choice
+    return true
+EndFunction
 
 Event OnQuestInit()
     player = Game.GetPlayer()
@@ -56,6 +142,7 @@ EndEvent
 Function BeginSession()
     arrangementID += 1
     batchActive = false
+    scanning = false
     ready = false
     menuActive = false
     generation += 1
@@ -63,6 +150,7 @@ Function BeginSession()
     CancelTimer(102)
     CancelTimer(103)
     CancelTimer(104)
+    CancelTimer(105)
     lastReach = None
     if gatheredBodies == None
         gatheredBodies = new ObjectReference[0]
@@ -78,6 +166,11 @@ Function BeginSession()
         manualQueue = new ObjectReference[0]
         working = new ObjectReference[0]
         deferred = new ObjectReference[0]
+    endif
+    if published == None
+        published = new ObjectReference[0]
+        pausedAuto = new ObjectReference[0]
+        retryManual = new ObjectReference[0]
     endif
     if manualDeferred == None
         manualDeferred = new ObjectReference[0]
@@ -96,12 +189,37 @@ Function Stage(string detail)
     endif
 EndFunction
 
+Event OnPlayerTeleport()
+    if ready && !scanning
+        StartTimer(0.05, 103)
+    endif
+EndEvent
+
 Event OnTimer(int timerID)
     int epoch = generation
+    if timerID == 105
+        if ready && !guideBusy
+            guideBusy = true
+            if !Utility.IsInMenuMode() && player.Is3DLoaded()
+                RefreshGuide(epoch)
+            endif
+            guideBusy = false
+            if epoch == generation
+                StartTimer(1.5, 105)
+            endif
+        endif
+        return
+    endif
     if timerID == 103
-        if ready
+        if ready && !scanning
+            scanning = true
             CheckPlayerCell(epoch)
             if epoch == generation
+                if pending.Length && !published.Length
+                    published = pending
+                    pending = new ObjectReference[0]
+                endif
+                scanning = false
                 StartTimer(0.40, 103)
             endif
         endif
@@ -124,14 +242,15 @@ Event OnTimer(int timerID)
         StartTimer(1.0, 101)
         return
     endif
-    Stage("=== ALE 1.4.5 load lootRadius=2048 ===")
-    if F4SE.GetPluginVersion("ALE_Batch") < 6
+    Stage("=== ALE 1.5.6 load lootRadius=2048 ===")
+    if F4SE.GetPluginVersion("ALE_Batch") < 12
         Stage("ERROR ALE_Batch.dll unavailable")
-        Debug.MessageBox("眼球机批处理插件 ALE_Batch.dll 未加载，收集未启动。需要 F4SE 和 Fallout 4 1.10.163。")
+        Debug.MessageBox(TextFor("眼球机批处理插件 ALE_Batch.dll 未加载，收集未启动。需要 F4SE 和 Fallout 4 1.10.163。", "ALE_Batch.dll v12 required. Collection stopped. Check F4SE and Fallout 4 1.10.163.", "Для сбора нужна ALE_Batch.dll v12. Проверьте F4SE и Fallout 4 1.10.163."))
         return
     endif
+    ApplyLanguage(MCM.GetModSettingInt("AutoLootEyebot", "iLanguage:Main"))
     if !bin || !mainMenu || !options || !settlements
-        Debug.MessageBox("AutoLootEyebot: missing warehouse, menus or WorkshopParent")
+        Debug.MessageBox(TextFor("缺少眼球机仓库、菜单或 WorkshopParent", "Missing storage, menus or WorkshopParent.", "Не найдено хранилище, меню или WorkshopParent."))
         return
     endif
     types = new Var[0]
@@ -161,7 +280,24 @@ Event OnTimer(int timerID)
         current = player.GetParentCell()
     endif
     vendors = None
+    RegisterForPlayerTeleport()
+    guideSettingsLog = ""
+    guideScanLog = ""
+    guideQuest = Game.GetFormFromFile(0x80A, "AutoLootEyebot.esp") as Quest
+    lockFX = Game.GetFormFromFile(0x80B, "AutoLootEyebot.esp") as EffectShader
+    doorFX = Game.GetFormFromFile(0x80C, "AutoLootEyebot.esp") as EffectShader
+    guideBusy = false
     ready = true
+    if guideQuest && lockFX && doorFX
+        UpdateGlow(lockFX, litLocks, None)
+        UpdateGlow(doorFX, litDoors, None)
+        litLocks = new ObjectReference[0]
+        litDoors = new ObjectReference[0]
+        StartTimer(0.6, 105)
+    else
+        Stage("ERROR missing exploration quest or shader records")
+        Debug.Notification(TextFor("眼球机探索辅助缺少任务或高亮资源", "Missing Eyebot quest or highlight resources.", "Нет задания глазобота или ресурсов подсветки."))
+    endif
     Stage("ready " + current)
     StartTimer(0.1, 103)
     StartTimer(0.25, 104)
@@ -172,20 +308,11 @@ EndEvent
 
 Function IndexVendors()
     Stage("merchant index begin")
-    Form[] factions = System:Form.GetAllByType(System:Form.GetTypeByTypeString("FACT"))
-    ObjectReference[] merchantBoxes = new ObjectReference[0]
-    int i = 0
-    while i < factions.Length
-        ObjectReference merchant = GardenOfEden.GetFactionMerchantContainer(factions[i] as Faction)
-        if merchant && merchantBoxes.Find(merchant) < 0
-            merchantBoxes.Add(merchant)
-        endif
-        i += 1
-        if i % 64 == 0
-            Utility.Wait(0.02)
-        endif
-    endwhile
-    vendors = merchantBoxes
+    vendors = ALE_Batch.SelectRefs(new ObjectReference[0], 2)
+    if !vendors || !vendors.Length
+        Stage("ERROR merchant index unavailable; container transfers blocked")
+        return
+    endif
     Stage("merchant index complete " + vendors.Length)
 EndFunction
 
@@ -270,21 +397,28 @@ ObjectReference[] Function Coverage(Reach zone, ObjectReference[] localRefs)
         i -= 1
         ObjectReference body = tracked[i]
         if body && allRefs.Find(body) < 0 && !body.IsDeleted() && InReach(body, zone)
-            allRefs.Add(body)
+            allRefs = IncludeRef(allRefs, body)
         endif
     endwhile
     return allRefs
 EndFunction
 
+ObjectReference[] Function IncludeRef(ObjectReference[] refs, ObjectReference target)
+    if refs.Find(target) >= 0
+        return refs
+    endif
+    return System:Array.Add(refs as Var[], target) as ObjectReference[]
+EndFunction
+
 Function QueueDepartures(ObjectReference[] leaving)
-    int i = 0
-    while i < leaving.Length
-        ObjectReference ref = leaving[i]
-        if ref && ref != player && ref != bin && pending.Find(ref) < 0
-            pending.Add(ref)
-        endif
-        i += 1
-    endwhile
+    if !leaving.Length
+        return
+    endif
+    ; Use the native array operations used by Capture/Coverage. Papyrus Add
+    ; produced a batch of only 128 in the 218-source interior transition.
+    int priorCount = pending.Length
+    pending = MergeRefs(pending, leaving)
+    Stage("queue leaving=" + leaving.Length + " prior=" + priorCount + " pending=" + pending.Length + " published=" + published.Length)
 EndFunction
 
 Function CheckPlayerCell(int epoch)
@@ -336,7 +470,7 @@ Function CheckPlayerCell(int epoch)
             n -= 1
             ObjectReference candidate = active[n]
             if candidate && localCache.Find(candidate) < 0 && !InReach(candidate, zone)
-                crossed.Add(candidate)
+                crossed = IncludeRef(crossed, candidate)
                 active.Remove(n)
             endif
         endwhile
@@ -360,7 +494,7 @@ Function CheckPlayerCell(int epoch)
     sampledAt = now
     QueueDepartures(leaving)
     ; Forget a moved source only after transferring responsibility to the
-    ; queue. The worker checks range again if the player has returned.
+    ; queue. A return trip does not cancel an accepted departure.
     int departed = leaving.Length
     while departed > 0 && gatheredBodies.Length > 0
         departed -= 1
@@ -371,32 +505,37 @@ Function CheckPlayerCell(int epoch)
     endwhile
     if refresh && trappedOnEntry.Length
         ObjectReference[] retained = MergeRefs(MergeRefs(active, pending), MergeRefs(deferred, working))
+        retained = MergeRefs(retained, MergeRefs(published, pausedAuto))
+        retained = MergeRefs(retained, MergeRefs(manualQueue, retryManual))
         trappedOnEntry = System:Array.Intersect(trappedOnEntry as Var[], retained as Var[]) as ObjectReference[]
     endif
-    if refresh && deferred.Length
-        ObjectReference[] retryLater = deferred
-        deferred = new ObjectReference[0]
-        int k = retryLater.Length
+    if refresh
+        retryDue = true
+    endif
+EndFunction
+
+; Only the collection worker mutates deferred and the retry queues.
+Function RetryDeferred()
+    retryDue = false
+    if deferred.Length
+        int k = deferred.Length
         while k > 0
             k -= 1
-            ObjectReference waiting = retryLater[k]
+            ObjectReference waiting = deferred[k]
             int requested = manualDeferred.Find(waiting)
             if waiting && !waiting.IsDeleted()
                 Cell source = waiting.GetParentCell()
                 if source && source.IsLoaded() && (!(waiting.GetBaseObject() as Flora) || waiting.Is3DLoaded())
                     if requested >= 0
                         manualDeferred.Remove(requested)
-                        if manualQueue.Find(waiting) < 0
-                            manualQueue.Add(waiting)
-                        endif
-                        manualRequested = true
-                    elseif pending.Find(waiting) < 0
-                        pending.Add(waiting)
+                        retryManual = IncludeRef(retryManual, waiting)
+                    else
+                        pausedAuto = IncludeRef(pausedAuto, waiting)
                     endif
-                elseif deferred.Find(waiting) < 0
-                    deferred.Add(waiting)
+                    deferred.Remove(k)
                 endif
             else
+                deferred.Remove(k)
                 if requested >= 0
                     manualDeferred.Remove(requested)
                 endif
@@ -408,15 +547,13 @@ EndFunction
 
 ObjectReference[] Function RememberTraps(ObjectReference[] refs)
     ObjectReference[] result = new ObjectReference[0]
-    int n = refs.Length
+    ObjectReference[] boxes = ALE_Batch.SelectRefs(refs, 1)
+    int n = boxes.Length
     while n > 0
         n -= 1
-        if n % 32 == 0
-            Utility.Wait(0.02)
-        endif
-        ObjectReference target = refs[n]
-        if target && (System:ObjectReference.GetBaseObject(target) as Container) && Trapped(target)
-            result.Add(target)
+        ObjectReference target = boxes[n]
+        if target && Trapped(target)
+            result = IncludeRef(result, target)
         endif
     endwhile
     return result
@@ -425,10 +562,10 @@ EndFunction
 Function RequestCollection()
     Reach zone = PlayerReach()
     if !zone
-        Debug.Notification("区域未加载，无法收集")
+        Debug.Notification(TextFor("区域未加载，无法收集", "Area not loaded. Cannot collect loot.", "Локация не загружена. Сбор невозможен."))
         return
     endif
-    Debug.Notification("正在收集当前区域和附近物资")
+    Debug.Notification(TextFor("正在收集当前区域和附近物资", "Collecting loot in this area and nearby", "Сбор предметов здесь и поблизости"))
     ObjectReference[] inside = Capture(zone.area)
     ObjectReference[] refs = Coverage(zone, inside)
     Stage("manual cell=" + zone.area + " cellRefs=" + inside.Length + " combined=" + refs.Length)
@@ -437,23 +574,40 @@ Function RequestCollection()
 EndFunction
 
 Function DrainCollection(int epoch)
-    if !manualRequested && pending.Length == 0 && working.Length == 0
+    if retryDue && deferred.Length && !working.Length && !manualRequested && !pausedAuto.Length && !retryManual.Length
+        RetryDeferred()
+        if epoch != generation || batchActive
+            return
+        endif
+    endif
+    if !manualRequested && !retryManual.Length && !pausedAuto.Length && !published.Length && !working.Length
         return
     endif
     transferring = true
-    bool manual = manualRequested
-    ObjectReference[] targets = pending
+    bool manual = false
     if working.Length
-        targets = working
         manual = workingManual
-    elseif manual
+    elseif manualRequested
+        manual = true
         manualRequested = false
-        targets = manualQueue
+        working = manualQueue
         manualQueue = new ObjectReference[0]
+    elseif retryManual.Length
+        manual = true
+        working = retryManual
+        retryManual = new ObjectReference[0]
+    elseif pausedAuto.Length
+        working = pausedAuto
+        pausedAuto = new ObjectReference[0]
+        if published.Length
+            working = MergeRefs(working, published)
+            published = new ObjectReference[0]
+        endif
     else
-        pending = new ObjectReference[0]
+        working = published
+        published = new ObjectReference[0]
     endif
-    working = targets
+    ObjectReference[] targets = working
     workingManual = manual
     cachedPlace = None
     int i = workIndex
@@ -462,8 +616,12 @@ Function DrainCollection(int epoch)
     int skipped = 0
     int empty = 0
     int failures = 0
-    int returned = 0
-    Stage("collect begin manual=" + manual + " targets=" + targets.Length)
+    int requeued = 0
+    int startedAt = i
+    batchItems = 0
+    float began = Utility.GetCurrentRealTime()
+    ObjectReference[] excluded = ALE_Batch.SelectRefs(targets, 0)
+    Stage("collect begin manual=" + manual + " targets=" + targets.Length + " prefiltered=" + excluded.Length + " start=" + startedAt)
     while i < targets.Length
         if epoch != generation
             transferring = false
@@ -471,24 +629,16 @@ Function DrainCollection(int epoch)
         endif
         ObjectReference target = targets[i]
         if !manual && (manualRequested || batchActive)
-            while i < targets.Length
-                if pending.Find(targets[i]) < 0
-                    pending.Add(targets[i])
-                endif
-                i += 1
-            endwhile
+            ObjectReference[] tail = System:Array.Skip(targets as Var[], i) as ObjectReference[]
+            pausedAuto = MergeRefs(tail, pausedAuto)
+            requeued = tail.Length
+            i = targets.Length
         else
-            Reach live = PlayerReach()
-            if !target || target == bin || target == player || target.IsDeleted() || target.IsDisabled() || target.GetContainer()
+            if !target || excluded.Find(target) >= 0 || target == bin || target == player || target.IsDeleted() || target.IsDisabled() || target.GetContainer()
                 skipped += 1
-            elseif !live || !target.GetParentCell()
+            elseif !player.GetParentCell() || !target.GetParentCell()
                 DeferSource(target, manual)
                 held += 1
-            elseif !manual && (InReach(target, live))
-                returned += 1
-                if snapshot.Find(target) < 0
-                    snapshot.Add(target)
-                endif
             elseif trappedOnEntry.Find(target) >= 0
                 skipped += 1
             else
@@ -497,6 +647,7 @@ Function DrainCollection(int epoch)
                 Form sourceBase = target.GetBaseObject()
                 int deliveredCount = Collect(target, sourceBase)
                 total += deliveredCount
+                batchItems = total
                 if deliveredCount > 0
                     Stage("deposit manual=" + manual + " source=" + target + " base=" + sourceBase + " count=" + deliveredCount)
                 endif
@@ -520,51 +671,60 @@ Function DrainCollection(int epoch)
     workIndex = 0
     working = new ObjectReference[0]
     transferring = false
-    Stage("collect complete manual=" + manual + " transferred=" + total + " skipped=" + skipped + " empty=" + empty + " returned=" + returned + " deferred=" + held + " failed=" + failures)
+    Stage("collect complete manual=" + manual + " transferred=" + total + " skipped=" + skipped + " empty=" + empty + " processed=" + (i - startedAt - requeued) + " requeued=" + requeued + " deferred=" + held + " failed=" + failures + " seconds=" + (Utility.GetCurrentRealTime() - began))
     if !manual
-        lastAuto = "上次自动收集：入库 " + total + " 件，跳过 " + skipped + "，空 " + empty + "，返回范围 " + returned + "，失败 " + failures
+        lastAuto = "上次自动收集：入库 " + total + " 件，跳过 " + skipped + "，空 " + empty + "，重新排队 " + requeued + "，失败 " + failures
+        lastAutoEN = "Last auto-collection. Stored " + total + ", skipped " + skipped + ", empty " + empty + ", requeued " + requeued + ", failed " + failures
+        lastAutoRU = "Последний автосбор. В хранилище " + total + ", пропущено " + skipped + ", пусто " + empty + ", повторно в очереди " + requeued + ", ошибок " + failures
     endif
     if manual
-        Debug.Notification("入库 " + total + " 件，跳过 " + skipped + "，空 " + empty + "，待处理 " + held + "，失败 " + failures)
+        Debug.Notification(TextFor("入库 ", "Stored ", "В хранилище ") + total + TextFor(" 件，跳过 ", ", skipped ", ", пропущено ") + skipped + TextFor("，空 ", ", empty ", ", пусто ") + empty + TextFor("，待处理 ", ", pending ", ", ожидают ") + held + TextFor("，失败 ", ", failed ", ", ошибок ") + failures)
     elseif failures > 0
-        Debug.Notification("眼球机有 " + failures + " 个来源收集失败，请查看日志")
+        Debug.Notification(TextFor("眼球机有 ", "Failed sources — ", "Не удалось собрать из источников — ") + failures + TextFor(" 个来源收集失败，请查看日志", ". Check the log.", ". Проверьте журнал."))
     endif
 EndFunction
 
 Function DeferSource(ObjectReference target, bool manual)
     if manual && manualDeferred.Find(target) < 0
-        manualDeferred.Add(target)
+        manualDeferred = IncludeRef(manualDeferred, target)
     endif
     if deferred.Find(target) < 0
-        deferred.Add(target)
+        deferred = IncludeRef(deferred, target)
     endif
 EndFunction
 
 Function ShowCollectionReport()
     Utility.Wait(0.1)
-    string autoText = lastAuto
-    string bodyText = lastBodies
+    string autoText = ReportText(lastAuto, lastAutoEN, lastAutoRU)
+    string bodyText = ReportText(lastBodies, lastBodiesEN, lastBodiesRU)
     if autoText == ""
-        autoText = "尚无自动收集记录"
+        autoText = TextFor("尚无自动收集记录", "No automatic collections yet", "Автосбор ещё не выполнялся")
     endif
     if bodyText == ""
-        bodyText = "尚无尸体整理记录"
+        bodyText = TextFor("尚无尸体整理记录", "No bodies gathered yet", "Тела ещё не собирались")
     endif
-    int remaining = pending.Length + working.Length - workIndex + manualQueue.Length
-    Debug.MessageBox(autoText + "\n排队和处理中 " + remaining + "，待重新加载 " + deferred.Length + "\n" + bodyText)
+    int remaining = pending.Length + published.Length + pausedAuto.Length + retryManual.Length + working.Length - workIndex + manualQueue.Length
+    if transferring
+        autoText = TextFor("正在收集 ", "Collecting ", "Сбор ") + workIndex + "/" + working.Length + TextFor("，本轮已入库 ", ", stored this run ", ", собрано за цикл ") + batchItems + TextFor(" 件\n", "\n", "\n") + autoText
+    endif
+    string detail = ""
+    if lastHarvestFailure != ""
+        detail = TextFor("\n最近一次采摘异常：", "\nLast harvest issue — ", "\nПоследняя ошибка сбора урожая — ") + ReportText(lastHarvestFailure, lastHarvestFailureEN, lastHarvestFailureRU)
+    endif
+    Debug.MessageBox(autoText + TextFor("\n排队和处理中 ", "\nQueued or active ", "\nВ очереди и в работе ") + remaining + TextFor("，待重新加载 ", ", awaiting reload ", ", ждут загрузки ") + deferred.Length + "\n" + bodyText + detail)
 EndFunction
 
 Function GiveRemote()
     Form device = Game.GetFormFromFile(0x808, "AutoLootEyebot.esp")
     Actor owner = Game.GetPlayer()
     if !device
-        Debug.MessageBox("眼球机遥控器记录缺失，请检查 AutoLootEyebot.esp 版本")
+        Debug.MessageBox(TextFor("眼球机遥控器记录缺失，请检查 AutoLootEyebot.esp 版本", "Eyebot remote missing. Check AutoLootEyebot.esp.", "Пульт глазобота не найден. Проверьте AutoLootEyebot.esp."))
         return
     endif
     if owner.GetItemCount(device) == 0
         owner.AddItem(device, 1, false)
     elseif remoteIssued
-        Debug.Notification("背包中已有眼球机遥控器")
+        Debug.Notification(TextFor("背包中已有眼球机遥控器", "You already have an Eyebot remote", "Пульт глазобота уже в инвентаре"))
     endif
     remoteIssued = owner.GetItemCount(device) > 0
     Stage("remote issued=" + remoteIssued)
@@ -600,7 +760,7 @@ EndFunction
 
 Function OpenStorage()
     if !bin.Activate(player, true)
-        Debug.Notification("眼球机仓库打开失败")
+        Debug.Notification(TextFor("眼球机仓库打开失败", "Could not open Eyebot storage", "Не удалось открыть хранилище глазобота"))
     endif
 EndFunction
 
@@ -633,13 +793,13 @@ Function OpenLogistics()
     elseif choice == 3 && (setting == 0 || setting == 1)
         Mark(aimed, setting == 1)
     elseif choice < 0 || setting < 0
-        Debug.Notification("眼球机菜单打开失败，请查看会话日志")
+        Debug.Notification(TextFor("眼球机菜单打开失败，请查看会话日志", "Could not open the Eyebot menu. Check the session log.", "Не удалось открыть меню глазобота. Проверьте журнал сеанса."))
     endif
 EndFunction
 
 Function Mark(ObjectReference target, bool permit)
     if !target || target == bin || !(target.GetBaseObject() as Container)
-        Debug.Notification("请先瞄准容器，再打开眼球机菜单")
+        Debug.Notification(TextFor("请先瞄准容器，再打开眼球机菜单", "Aim at a container before opening the Eyebot menu", "Наведите прицел на контейнер и откройте меню глазобота"))
         return
     endif
     int index = denied.Find(target)
@@ -652,10 +812,10 @@ Function Mark(ObjectReference target, bool permit)
     endif
     if permit
         allowed.Add(target)
-        Debug.Notification("已允许收集此容器")
+        Debug.Notification(TextFor("已允许收集此容器", "Collection allowed for this container", "Сбор из этого контейнера разрешён"))
     else
         denied.Add(target)
-        Debug.Notification("已禁止收集此容器")
+        Debug.Notification(TextFor("已禁止收集此容器", "Collection blocked for this container", "Сбор из этого контейнера запрещён"))
     endif
 EndFunction
 
@@ -771,6 +931,10 @@ int Function Collect(ObjectReference target, Form base)
         endif
         if vendors == None
             IndexVendors()
+        endif
+        if !vendors || !vendors.Length
+            sourceFailed = true
+            return 0
         endif
         if Infrastructure(target, base) || target.IsLocked() || GardenOfEden.IsCrimeToActivate(target)
             return 0
@@ -964,6 +1128,7 @@ EndFunction
 
 ; Walk each list once. Never roll a second copy of a randomized yield.
 Form[] Function HarvestProducts(Form crop)
+    harvestPacks = new Form[0]
     Form[] todo = new Form[0]
     Form[] products = new Form[0]
     todo.Add(crop)
@@ -990,6 +1155,7 @@ Form[] Function HarvestProducts(Form crop)
                 Stage("missing harvest output pack=" + node)
                 return None
             elseif output != node
+                harvestPacks.Add(node)
                 if todo.Find(output) < 0
                     todo.Add(output)
                 endif
@@ -1001,63 +1167,173 @@ Form[] Function HarvestProducts(Form crop)
     return products
 EndFunction
 
+; OnActivate and Horizon's pack script own the entire reward path. Never move
+; an intermediate pack or roll an output list ourselves.
+Event ObjectReference.OnItemAdded(ObjectReference sender, Form item, int count, ObjectReference instance, ObjectReference source)
+    ObjectReference activePlant = harvestPlant
+    if !activePlant || sender != player || count <= 0
+        return
+    endif
+    int index = harvestWatch.Find(item)
+    if index < 0 || activePlant != harvestPlant
+        return
+    endif
+    ; Script AddItem has no source. Exclude transfers from other containers
+    ; and persistent pickups that cannot be attributed to this activation.
+    if source == activePlant || (!source && !instance)
+        harvestAdded[index] = harvestAdded[index] + count
+    else
+        harvestExternal[index] = harvestExternal[index] + count
+    endif
+    harvestEvents += 1
+EndEvent
+
+bool Function HarvestAllowed(ObjectReference plant, Flora base)
+    return plant && !plant.IsDeleted() && !plant.IsDisabled() && plant.GetBaseObject() == base && !plant.IsActivationBlocked() && !plant.IsQuestItem() && !GardenOfEden.IsCrimeToActivate(plant) && !GardenOfEden2.IsHarvested(plant)
+EndFunction
+
+Function EndHarvestWatch()
+    harvestPlant = None
+    UnregisterForRemoteEvent(player, "OnItemAdded")
+    int i = harvestWatch.Length
+    while i > 0
+        i -= 1
+        RemoveInventoryEventFilter(harvestWatch[i])
+    endwhile
+EndFunction
+
 int Function Harvest(ObjectReference plant, Flora base)
-    if GardenOfEden2.IsHarvested(plant)
+    if !HarvestAllowed(plant, base)
         return 0
     endif
     Form crop = GardenOfEden2.GetProduceForm(base)
-    if !crop
-        sourceFailed = true
-        Stage("harvest missing produce plant=" + plant + " base=" + base)
-        return 0
+    Form[] products
+    if crop
+        products = HarvestProducts(crop)
     endif
-    Form[] products = HarvestProducts(crop)
     if !products || products.Length == 0
-        sourceFailed = true
-        Stage("harvest unresolved plant=" + plant + " crop=" + crop)
+        ; Script-only flora can still grant perks. Never guess at backpack contents.
+        if HarvestAllowed(plant, base)
+            bool scriptAccepted = plant.Activate(player, false)
+            sourceFailed = true
+            string plantName1145 = base.GetName()
+            lastHarvestFailure = plantName1145 + "，已请求采摘，无法识别产物"
+            lastHarvestFailureEN = plantName1145 + " — harvest requested, unknown yield"
+            lastHarvestFailureRU = plantName1145 + " — сбор запрошен, урожай не распознан"
+            Stage("harvest unresolved plant=" + plant + " crop=" + crop + " activated=" + scriptAccepted)
+        endif
         return 0
     endif
+
+    int productCount = products.Length
+    harvestWatch = new Form[0]
+    harvestAdded = new int[0]
+    harvestExternal = new int[0]
+    harvestEvents = 0
     int[] baseline = new int[0]
+    int[] observed = new int[0]
     int i = 0
-    while i < products.Length
-        baseline.Add(player.GetItemCount(products[i]))
+    while i < productCount + harvestPacks.Length
+        Form watched
+        if i < productCount
+            watched = products[i]
+        else
+            watched = harvestPacks[i - productCount]
+        endif
+        harvestWatch.Add(watched)
+        harvestAdded.Add(0)
+        harvestExternal.Add(0)
+        baseline.Add(player.GetItemCount(watched))
+        observed.Add(baseline[i])
+        AddInventoryEventFilter(watched)
         i += 1
     endwhile
-    if GardenOfEden2.IsHarvested(plant) || plant.IsActivationBlocked() || plant.IsQuestItem() || GardenOfEden.IsCrimeToActivate(plant)
+    if !RegisterForRemoteEvent(player, "OnItemAdded")
+        EndHarvestWatch()
+        sourceFailed = true
+        string plantName1177 = base.GetName()
+        lastHarvestFailure = plantName1177 + "，无法监听采摘奖励，未激活植物"
+        lastHarvestFailureEN = plantName1177 + " — could not track rewards. Plant left untouched."
+        lastHarvestFailureRU = plantName1177 + " — не удалось отследить награду. Растение не тронуто."
+        Stage("harvest registration failed plant=" + plant)
         return 0
     endif
-    bool accepted = plant.Activate(player)
+    if !HarvestAllowed(plant, base)
+        EndHarvestWatch()
+        return 0
+    endif
+    harvestPlant = plant
+    bool accepted = plant.Activate(player, false)
+    ; Do not race a pack's OnContainerChanged or take the first bonus
+    ; while the primary yield is still being issued.
     int polls = 0
+    int quiet = 0
     bool received = false
-    bool waiting = true
-    while waiting
+    bool packPending = false
+    int events = 0
+    while polls < 30 && (quiet < 2 || !received || packPending)
+        Utility.Wait(0.10)
+        polls += 1
+        quiet += 1
+        packPending = false
         i = 0
-        while i < products.Length && !received
-            received = player.GetItemCount(products[i]) > baseline[i]
+        while i < harvestWatch.Length
+            int currentCount = player.GetItemCount(harvestWatch[i])
+            if observed[i] != currentCount
+                quiet = 0
+                observed[i] = currentCount
+            endif
+            if i < productCount
+                if harvestAdded[i] > 0
+                    received = true
+                endif
+            elseif currentCount > baseline[i] + harvestExternal[i]
+                packPending = true
+            endif
             i += 1
         endwhile
-        waiting = !received && polls < 10 && (accepted || GardenOfEden2.IsHarvested(plant))
-        if waiting
-            Utility.Wait(0.10)
-            polls += 1
+        if events != harvestEvents
+            events = harvestEvents
+            quiet = 0
         endif
     endwhile
-    if !received
+    EndHarvestWatch()
+    if !received || packPending || quiet < 2
         sourceFailed = true
-        Stage("harvest no yield plant=" + plant + " crop=" + crop + " candidates=" + products.Length + " activated=" + accepted + " harvested=" + GardenOfEden2.IsHarvested(plant) + " polls=" + polls)
+        string plantName1223 = base.GetName()
+        lastHarvestFailure = plantName1223 + "，采摘奖励尚未确认，未转移"
+        lastHarvestFailureEN = plantName1223 + " — reward unconfirmed. Nothing transferred."
+        lastHarvestFailureRU = plantName1223 + " — награда не подтверждена. Ничего не перемещено."
+        Stage("harvest unsettled plant=" + plant + " crop=" + crop + " activated=" + accepted + " harvested=" + GardenOfEden2.IsHarvested(plant) + " events=" + events + " packPending=" + packPending + " polls=" + polls)
         return 0
     endif
     int total = 0
     i = 0
-    while i < products.Length
-        Form item = products[i]
-        int gained = player.GetItemCount(item) - baseline[i]
-        if gained > 0
-            int moved = MoveInventoryItem(player, item, gained, false, baseline[i])
-            total += moved
-            Stage("harvest plant=" + plant + " item=" + item + " gained=" + gained + " stored=" + moved)
+    while i < productCount
+        if harvestAdded[i] > 0
+            Form item = products[i]
+            int reserve = baseline[i] + harvestExternal[i]
+            int gained = player.GetItemCount(item) - reserve
+            if gained > harvestAdded[i]
+                gained = harvestAdded[i]
+            endif
+            int moved = 0
+            if gained > 0
+                moved = MoveInventoryItem(player, item, gained, false, reserve)
+                total += moved
+            endif
+            Stage("harvest plant=" + plant + " item=" + item + " awarded=" + harvestAdded[i] + " net=" + gained + " stored=" + moved)
             if moved < gained
                 sourceFailed = true
+                string plantName1245 = base.GetName()
+                lastHarvestFailure = plantName1245 + "，入库 " + moved + "/" + gained
+                lastHarvestFailureEN = plantName1245 + " — stored " + moved + "/" + gained
+                lastHarvestFailureRU = plantName1245 + " — в хранилище " + moved + "/" + gained
+            elseif gained <= 0
+                string plantName1247 = base.GetName()
+                lastHarvestFailure = plantName1247 + "，奖励已发放，背包无可转移增量"
+                lastHarvestFailureEN = plantName1247 + " — reward issued, no new items to transfer"
+                lastHarvestFailureRU = plantName1247 + " — награда получена, новых предметов для переноса нет"
             endif
         endif
         i += 1
@@ -1071,16 +1347,16 @@ bool batchActive
 
 Function Arrange()
     if batchActive
-        Debug.Notification("眼球机正在集中搬运尸体")
+        Debug.Notification(TextFor("眼球机正在集中搬运尸体", "Eyebot is already gathering bodies", "Глазобот уже собирает тела"))
         return
     endif
-    if F4SE.GetPluginVersion("ALE_Batch") < 6
-        Debug.MessageBox("眼球机批处理插件未加载，无法搬运尸体")
+    if F4SE.GetPluginVersion("ALE_Batch") < 12
+        Debug.MessageBox(TextFor("眼球机批处理插件未加载，无法搬运尸体", "Cannot gather bodies. ALE_Batch.dll v12 required.", "Для сбора тел нужна ALE_Batch.dll v12."))
         return
     endif
     Cell area = player.GetParentCell()
     if !area
-        Debug.Notification("当前区域尚未加载")
+        Debug.Notification(TextFor("当前区域尚未加载", "Area not loaded yet", "Локация ещё не загружена"))
         return
     endif
     batchActive = true
@@ -1092,50 +1368,142 @@ Function Arrange()
     endif
 EndFunction
 
-; Two probes per sector at most, independent of the number of bodies.
-int Function PlanSectors(float[] center, float heading)
+ ; Estimate usable directions once, then probe the floor for each candidate.
+float[] Function GridPoints(float[] center, float heading, int count)
+    float fwdX = Math.Sin(heading)
+    float fwdY = Math.Cos(heading)
+    float[] point = new float[3]
+    Var[] coords = new Var[0]
     int ignore = GardenOfEden3.GetCollisionObjectFilter(player)
-    int n = 0
-    int clear = 0
-    while n < 8
-        float angle = heading + n * 45.0
-        GardenOfEden3:RayCastParams ray = new GardenOfEden3:RayCastParams
-        ray.fRayStartPosX = center[0]
-        ray.fRayStartPosY = center[1]
-        ray.fRayStartPosZ = center[2] + 56.0
-        ray.fRayAngleZ = angle
-        ray.fRayLength = 244.0
-        ray.sCollisionLayers = "30"
-        if ignore >= 0
-            ray.iCollisionObjectFilter = ignore
-        endif
-        GardenOfEden3:RayCastResult hit = GardenOfEden3.RayCast(ray)
-        if !hit || !hit.bValid
-            return -1
-        endif
-        float radius = 194.0
-        if hit.bHasHit
-            radius = hit.fHitDistance - 50.0
-        endif
-        if radius >= 90.0
-            float sample = Math.Min(147.0, radius)
-            ray.fRayStartPosX += Math.Sin(angle) * sample
-            ray.fRayStartPosY += Math.Cos(angle) * sample
-            ray.bCastDownward = true
-            ray.fRayLength = 112.0
-            hit = GardenOfEden3.RayCast(ray)
-            if !hit || !hit.bValid
-                return -1
+    GardenOfEden3:RayCastParams ray = new GardenOfEden3:RayCastParams
+    ray.sCollisionLayers = "30"
+    if ignore >= 0
+        ray.iCollisionObjectFilter = ignore
+    endif
+    float[] reach = new float[8]
+    ray.fRayStartPosX = center[0]
+    ray.fRayStartPosY = center[1]
+    ray.fRayStartPosZ = center[2] + 60.0
+    ray.fRayLength = 1400.0
+    int i = 0
+    int open = 0
+    int errors = 0
+    while i < 8
+        ray.fRayAngleZ = heading + i * 45.0
+        GardenOfEden3:RayCastResult wall = GardenOfEden3.RayCast(ray)
+        if wall && wall.bValid
+            reach[i] = 1400.0
+            if wall.bHasHit
+                reach[i] = wall.fHitDistance - 40.0
             endif
-            if hit.bHasHit && Math.Abs(hit.fHitPosZ - center[2]) <= 42.0
-                center[4+n*2] = radius
-                center[5+n*2] = (hit.fHitPosZ - center[2]) / sample
-                clear += 1
+            if reach[i] >= 420.0
+                open += 1
             endif
+        else
+            errors += 1
         endif
-        n += 1
+        i += 1
     endwhile
-    return clear
+
+    int halfWidth = 1
+    if count > 24
+        halfWidth = 3
+    elseif count > 9
+        halfWidth = 2
+    endif
+    float pitch = 200.0
+    if open < 3
+        pitch = 112.0
+    elseif open < 6
+        pitch = 156.0
+    endif
+    int width = halfWidth * 2 + 1
+    int depth = Math.Ceiling(count * 1.0 / width)
+    if depth > 5
+        depth = 5
+    endif
+    ; Near front rows first, then the flanks, rear and remaining outer rows.
+    int rows = depth + 2
+    if rows > 6
+        rows = 6
+    endif
+    int slot = 0
+    int placed = 0
+    float[] floors = new float[7]
+    ray.bCastDownward = true
+    ray.fRayLength = 224.0
+    while placed < count && slot < (2 * rows + 1) * width
+        int band = slot / width
+        int col = slot % width
+        slot += 1
+        int row = band + 1
+        if band >= depth && band < depth + rows + 1
+            row = depth - band
+        elseif band >= depth + rows + 1
+            row = band - rows
+        endif
+        if band == 0 || row == 0 || row == -1 || row == depth + 1
+            floors[col] = center[2]
+        endif
+        int lane = (col + 1) / 2
+        if col % 2 == 1
+            lane = -lane
+        endif
+        if row != 0 || lane != 0
+            float side = lane * pitch
+            float forward = row * pitch
+            float angle = 90.0
+            if row != 0
+                angle = Math.Atan(side / forward)
+                if row < 0
+                    angle += 180.0
+                endif
+            elseif lane < 0
+                angle = 270.0
+            endif
+            int sector = Math.Floor((angle + 382.5) / 45.0) % 8
+            if Math.Sqrt(side * side + forward * forward) <= reach[sector]
+                point[0] = center[0] + fwdX * forward + fwdY * side
+                point[1] = center[1] + fwdY * forward - fwdX * side
+                ray.fRayStartPosX = point[0]
+                ray.fRayStartPosY = point[1]
+                ray.fRayStartPosZ = floors[col] + 112.0
+                GardenOfEden3:RayCastResult hit = GardenOfEden3.RayCast(ray)
+                if hit && hit.bValid && hit.bHasHit
+                    floors[col] = hit.fHitPosZ
+                    point[2] = hit.fHitPosZ + 26.0
+                    coords = System:Array.AddRange(coords, point as Var[])
+                    placed += 1
+                elseif !hit || !hit.bValid
+                    errors += 1
+                endif
+            endif
+        endif
+    endwhile
+
+    ; Share known floor patches evenly when the room is too small. With no
+    ; confirmed patch use the player's standing surface as the only anchor.
+    int anchors = placed
+    while placed < count
+        if anchors > 0
+            int baseIndex = (placed % anchors) * 3
+            point[0] = coords[baseIndex] as float
+            point[1] = coords[baseIndex + 1] as float
+            point[2] = coords[baseIndex + 2] as float
+            float turn = heading + (placed / anchors - 1) * 137.508
+            point[0] += Math.Sin(turn) * pitch * 0.39
+            point[1] += Math.Cos(turn) * pitch * 0.39
+        else
+            float bearing = heading + placed * 137.508
+            point[0] = center[0] + Math.Sin(bearing) * 86.0
+            point[1] = center[1] + Math.Cos(bearing) * 86.0
+            point[2] = center[2] + 32.0
+        endif
+        coords = System:Array.AddRange(coords, point as Var[])
+        placed += 1
+    endwhile
+    Stage("grid count=" + count + " pitch=" + pitch + " anchors=" + anchors + " compact=" + (count - anchors) + " probeErrors=" + errors)
+    return coords as float[]
 EndFunction
 
 Function RunBatch(Cell area, int request)
@@ -1145,7 +1513,7 @@ Function RunBatch(Cell area, int request)
     center[20] = MCM.GetModSettingFloat("AutoLootEyebot", "fCorpseRadius:Gather")
     if center[20] < 500.0 || center[20] > 16000.0
         Stage("ERROR invalid MCM fCorpseRadius:Gather=" + center[20])
-        Debug.MessageBox("搬尸范围读取失败，请检查 MCM 设置。")
+        Debug.MessageBox(TextFor("搬尸范围读取失败，请检查 MCM 设置。", "Could not read the body search radius. Check MCM.", "Не удалось прочитать радиус сбора тел. Проверьте MCM."))
         return
     endif
     center[0] = pos.X
@@ -1153,22 +1521,12 @@ Function RunBatch(Cell area, int request)
     center[2] = pos.Z
     float heading = player.GetAngleZ()
     center[3] = Math.DegreesToRadians(heading)
-    int sectors = PlanSectors(center, heading)
-    if sectors <= 0
-        Stage("batch ground sectors=" + sectors)
-        lastBodies = "附近没有可用落点，未移动尸体"
-        if sectors < 0
-            lastBodies = "地面探测失败，未移动尸体"
-        endif
-        Debug.Notification(lastBodies)
-        return
-    endif
     Cell[] cells = new Cell[0]
     if !area.IsInterior()
         cells = GardenOfEden3.GetGridCells()
     endif
     Actor[] activeActors = GardenOfEden2.GetAllActors(true)
-    Stage("batch begin id=" + request + " cell=" + area + " radius=" + center[20] + " sectors=" + sectors + " actors=" + activeActors.Length + " setupSeconds=" + (Utility.GetCurrentRealTime() - started))
+    Stage("batch begin id=" + request + " cell=" + area + " radius=" + center[20] + " actors=" + activeActors.Length + " setupSeconds=" + (Utility.GetCurrentRealTime() - started))
     if request != arrangementID || player.GetParentCell() != area
         if request == arrangementID
             batchActive = false
@@ -1184,17 +1542,38 @@ Function RunBatch(Cell area, int request)
     if player.GetParentCell() != area && (!moved || moved.Length == 0)
         batchActive = false
         Stage("batch cancelled on cell transition")
-        Debug.Notification("区域已切换，未执行搬运")
+        Debug.Notification(TextFor("区域已切换，未执行搬运", "Area changed. Bodies were not moved.", "Локация изменилась. Тела не перемещены."))
         return
     endif
     if !moved || moved.Length == 0
         batchActive = false
         lastBodies = "当前范围内没有可搬运的尸体"
+        lastBodiesEN = "No movable bodies in range"
+        lastBodiesRU = "В радиусе поиска нет доступных тел"
         Stage("batch complete found=0 elapsed=" + elapsed)
-        Debug.Notification(lastBodies)
+        Debug.Notification(ReportText(lastBodies, lastBodiesEN, lastBodiesRU))
         return
     endif
 
+    float[] xyz = GridPoints(center, heading, moved.Length)
+    if !xyz || xyz.Length != moved.Length * 3
+        Stage("grid coordinate array error count=" + moved.Length)
+        lastBodies = "尸体坐标生成异常，请查看日志"
+        lastBodiesEN = "Could not calculate body positions. Check the log."
+        lastBodiesRU = "Не удалось рассчитать позиции тел. Проверьте журнал."
+        Debug.Notification(ReportText(lastBodies, lastBodiesEN, lastBodiesRU))
+        return
+    endif
+    if request != arrangementID || player.GetParentCell() != area
+        Stage("grid cancelled by load or travel")
+        return
+    endif
+    if !ALE_Batch.PlaceGrid(moved, request, xyz)
+        Stage("grid placement interrupted id=" + request)
+        Debug.Notification(TextFor("尸体排列中断，请查看日志", "Body placement interrupted. Check the log.", "Расстановка тел прервана. Проверьте журнал."))
+        return
+    endif
+    elapsed = Utility.GetCurrentRealTime() - started
     Stage("batch dispatched=" + moved.Length + " elapsed=" + elapsed)
     Utility.Wait(0.25)
     if request != arrangementID
@@ -1206,7 +1585,7 @@ Function RunBatch(Cell area, int request)
     endif
     if !early || early.Length != 9
         Stage("batch early observation interrupted id=" + request)
-        Debug.Notification("搬运后首次位置读取中断")
+        Debug.Notification(TextFor("搬运后首次位置读取中断", "Initial position check interrupted", "Первая проверка позиций прервана"))
         return
     endif
     Utility.Wait(0.50)
@@ -1219,7 +1598,7 @@ Function RunBatch(Cell area, int request)
     endif
     if !stable || stable.Length < 9 || stable.Length != 9 + stable[0]
         Stage("batch final observation interrupted id=" + request)
-        Debug.Notification("搬运后最终位置读取中断")
+        Debug.Notification(TextFor("搬运后最终位置读取中断", "Final position check interrupted", "Итоговая проверка позиций прервана"))
         return
     endif
     ; Off-site failures must not become automatic loot departures.
@@ -1242,6 +1621,153 @@ Function RunBatch(Cell area, int request)
         Stage("batch detail log write failed")
         Debug.Trace("[ALE] AutoLootEyebot-batch.log write failed", 2)
     endif
-    lastBodies = "发现 " + moved.Length + " 具，躯干和引用到位 " + stable[0] + " 具，当前身边 " + stable[1] + " 具，未确认 " + (moved.Length - stable[0]) + " 具"
-    Debug.Notification(lastBodies)
+    lastBodies = "发现 " + moved.Length + " 具，按位到达 " + stable[0] + " 具，未确认 " + (moved.Length - stable[0]) + " 具"
+    lastBodiesEN = "Bodies found " + moved.Length + ", in position " + stable[0] + ", unconfirmed " + (moved.Length - stable[0]) + ""
+    lastBodiesRU = "Найдено тел " + moved.Length + ", на месте " + stable[0] + ", не подтверждено " + (moved.Length - stable[0]) + ""
+    Debug.Notification(ReportText(lastBodies, lastBodiesEN, lastBodiesRU))
+EndFunction
+
+; Exploration runs independently of the loot queue. Never activate a highlighted source.
+Quest guideQuest
+EffectShader lockFX
+EffectShader doorFX
+ObjectReference[] litLocks
+ObjectReference[] litDoors
+bool guideBusy
+string guideSettingsLog
+string guideScanLog
+
+Function UpdateGlow(EffectShader effect, ObjectReference[] previous, ObjectReference[] nextRefs)
+    int i = 0
+    if previous
+        i = previous.Length
+    endif
+    while i > 0
+        i -= 1
+        if previous[i] && (!nextRefs || nextRefs.Find(previous[i]) < 0)
+            effect.Stop(previous[i])
+        endif
+    endwhile
+    if nextRefs
+        i = nextRefs.Length
+    endif
+    while i > 0
+        i -= 1
+        if nextRefs[i] && (!previous || previous.Find(nextRefs[i]) < 0)
+            effect.Play(nextRefs[i])
+        endif
+    endwhile
+EndFunction
+
+Function UpdateDoorQuest(ObjectReference[] doors, bool enabled)
+    if !enabled
+        if guideQuest.IsRunning()
+            guideQuest.SetObjectiveDisplayed(10, false)
+            guideQuest.SetActive(false)
+            RefCollectionAlias oldDoors = guideQuest.GetAlias(0) as RefCollectionAlias
+            if oldDoors
+                oldDoors.RemoveAll()
+            endif
+            guideQuest.Stop()
+            Stage("guide targets cleared")
+        endif
+        return
+    endif
+    ; Keep the same displayed objective through empty cells and loading screens.
+    if !doors || doors.Length == 0
+        if guideQuest.IsRunning()
+            RefCollectionAlias emptyArea = guideQuest.GetAlias(0) as RefCollectionAlias
+            if emptyArea && emptyArea.GetCount() > 0
+                emptyArea.RemoveAll()
+                Stage("guide doors=0 targets=0")
+            endif
+        endif
+        return
+    endif
+    if !guideQuest.IsRunning() && !guideQuest.Start()
+        Stage("ERROR door quest could not start")
+        return
+    endif
+    RefCollectionAlias targets = guideQuest.GetAlias(0) as RefCollectionAlias
+    if !targets
+        Stage("ERROR door quest missing collection 0")
+        return
+    endif
+    int i = targets.GetCount()
+    bool changed = false
+    while i > 0
+        i -= 1
+        ObjectReference oldDoor = targets.GetAt(i)
+        if oldDoor && doors.Find(oldDoor) < 0
+            targets.RemoveRef(oldDoor)
+            changed = true
+        endif
+    endwhile
+    i = doors.Length
+    while i > 0
+        i -= 1
+        if doors[i] && targets.Find(doors[i]) < 0
+            targets.AddRef(doors[i])
+            changed = true
+        endif
+    endwhile
+    if !guideQuest.IsObjectiveDisplayed(10)
+        guideQuest.SetObjectiveDisplayed(10, true, false)
+        guideQuest.SetActive(true)
+    endif
+    if changed
+        Stage("guide doors=" + doors.Length + " targets=" + targets.GetCount())
+    endif
+EndFunction
+
+Function RefreshGuide(int epoch)
+    bool locks = MCM.GetModSettingBool("AutoLootEyebot", "bLocks:Guide")
+    bool glow = MCM.GetModSettingBool("AutoLootEyebot", "bDoors:Guide")
+    bool markers = MCM.GetModSettingBool("AutoLootEyebot", "bMarkers:Guide")
+    float radiusMeters = MCM.GetModSettingFloat("AutoLootEyebot", "fDoorRadius:Guide")
+    string settingsText = "guide settings locks=" + locks + " doors=" + glow + " markers=" + markers + " radiusMeters=" + radiusMeters
+    if guideSettingsLog != settingsText
+        Stage(settingsText)
+        guideSettingsLog = settingsText
+        guideScanLog = ""
+    endif
+    if !locks && !glow && !markers && !litLocks.Length && !litDoors.Length && !guideQuest.IsRunning()
+        return
+    endif
+    Cell area = player.GetParentCell()
+    if !area
+        return
+    endif
+    Cell[] cells = new Cell[0]
+    if !area.IsInterior() && (locks || glow || markers)
+        cells = GardenOfEden3.GetGridCells()
+    endif
+    ObjectReference[] lockedRefs = new ObjectReference[0]
+    ObjectReference[] visible = new ObjectReference[0]
+    ObjectReference[] doors = new ObjectReference[0]
+    if locks
+        lockedRefs = ALE_Batch.GuideScan(cells, area.GetFormID(), 0)
+    endif
+    if glow
+        visible = ALE_Batch.DoorScan(cells, area.GetFormID(), 1, radiusMeters)
+    endif
+    if locks && glow && lockedRefs.Length && visible.Length
+        visible = System:Array.Except(visible as Var[], lockedRefs as Var[]) as ObjectReference[]
+    endif
+    if markers
+        doors = ALE_Batch.DoorScan(cells, area.GetFormID(), 2, radiusMeters)
+    endif
+    if epoch != generation || area != player.GetParentCell()
+        return
+    endif
+    string scanText = "guide scan cell=" + area + " locks=" + lockedRefs.Length + " doors3D=" + visible.Length + " markerDoors=" + doors.Length
+    if guideScanLog != scanText
+        Stage(scanText)
+        guideScanLog = scanText
+    endif
+    UpdateGlow(lockFX, litLocks, lockedRefs)
+    litLocks = lockedRefs
+    UpdateGlow(doorFX, litDoors, visible)
+    litDoors = visible
+    UpdateDoorQuest(doors, markers)
 EndFunction

@@ -1,4 +1,5 @@
 # Run from PowerShell 7. Native failures must terminate packaging.
+param([switch]$Package)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Push-Location $PSScriptRoot
@@ -9,8 +10,21 @@ try {
     $stage = Join-Path $PSScriptRoot 'build/package'
     $plugins = Join-Path $stage 'F4SE/Plugins'
     $docs = Join-Path $stage 'Docs/AutoLootEyebot'
-    New-Item -ItemType Directory -Force -Path $plugins,$docs,'Packages' | Out-Null
+    New-Item -ItemType Directory -Force -Path $plugins,$docs | Out-Null
     Copy-Item 'dist/F4SE/Plugins/ALE_Batch.dll' $plugins
+    # Sanitize the static library's diagnostic filename in the package only.
+    # Match a complete NUL-terminated string, retaining its address and size.
+    $dll = Join-Path $plugins 'ALE_Batch.dll'
+    $bytes = [IO.File]::ReadAllBytes($dll)
+    $text = [Text.Encoding]::Latin1.GetString($bytes)
+    foreach ($sep in @('/', '\')) {
+        $leaf = "F4SE${sep}Interfaces.h"
+        $path = "$PSScriptRoot\vendor\commonlibf4\include\$leaf"
+        $old = [Text.Encoding]::Latin1.GetString([Text.Encoding]::UTF8.GetBytes($path))
+        $text = $text.Replace("$old`0", $leaf.PadRight($old.Length + 1, [char]0))
+    }
+    if ($text.Contains($PSScriptRoot)) { throw 'Unredacted build directory in package DLL' }
+    [IO.File]::WriteAllBytes($dll, [Text.Encoding]::Latin1.GetBytes($text))
     Copy-Item 'vendor/commonlibf4/LICENSE','vendor/commonlibf4/EXCEPTIONS' $docs
     Copy-Item 'README.md' $docs
     Copy-Item 'vendor/commonlibf4/lib/commonlib-shared/LICENSE' "$docs/CommonLib-Shared-LICENSE"
@@ -36,7 +50,12 @@ try {
     } finally { Pop-Location }
     python -B plugin.py "$env:FO4_DATA/Fallout4.esm" $stage
     python -B mcm.py $stage
-    $archive = Join-Path $PSScriptRoot 'Packages/AutoLootEyebot-1.4.5-CommonLibF4-1.10.163.zip'
-    Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
-    Get-FileHash $archive
+    if ($Package) {
+        New-Item -ItemType Directory -Force -Path 'Packages' | Out-Null
+        $archive = Join-Path $PSScriptRoot 'Packages/AutoLootEyebot-1.5.6-CommonLibF4-1.10.163.zip'
+        Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
+        Get-FileHash $archive
+    } else {
+        Write-Output "MO2 files: $stage"
+    }
 } finally { Pop-Location }

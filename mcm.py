@@ -1,6 +1,6 @@
-"""Build the MCM resources and language overrides for profiles using a different game language."""
+"""Build a Chinese MCM entry with three pages sharing setting and hotkey IDs."""
 from pathlib import Path
-import json, sys, zipfile
+import json, sys
 
 out = Path(sys.argv[1])
 name = "AutoLootEyebot"
@@ -13,8 +13,8 @@ def label(key, cn, en, ru):
     return token
 
 content = []
-config = dict(minMcmVersion=4, modName=name, displayName=label("Title","眼球机自动搜刮","AutoLoot Eyebot","Автосбор глазобота"),
-              pluginRequirements=[name+".esp"], content=content)
+config = dict(minMcmVersion=4, modName=name, displayName="眼球机自动搜刮",
+              pluginRequirements=[name+".esp"], pages=[])
 keys = dict(modName=name, keybinds=[])
 def section(text):
     content.append(dict(type="section", text=text))
@@ -35,6 +35,22 @@ content.append(dict(type="slider",id="fCorpseRadius:Gather",
     "Default 10000 game units. Applies on the next gather. Includes the entire current cell and loaded bodies within range outdoors. The loot radius stays at 2048.",
     "По умолчанию 10000 игровых единиц. Со следующего сбора учитывается вся текущая ячейка и загруженные тела в радиусе на открытой местности. Радиус сбора вещей остаётся 2048."),
     valueOptions=dict(sourceType="ModSettingFloat",min=500,max=16000,step=100)))
+section(label("Guide","探索辅助","Exploration","Исследование"))
+def toggle(key, title, hint):
+    content.append(dict(type="switcher",id="b"+key+":Guide",text=label(key,*title),
+                        help=label(key+"Help",*hint),valueOptions=dict(sourceType="ModSettingBool")))
+toggle("Locks",("高亮所有上锁物件","Highlight all locked objects","Подсвечивать все запертые объекты"),
+       ("包括容器、门和需要破解的终端机。解锁后取消锁高亮。","Includes containers, doors and terminals that require hacking. Clears on unlock.","Включая контейнеры, двери и терминалы. Подсветка снимается после разблокировки."))
+content.append(dict(type="slider", id="fDoorRadius:Guide",
+    text=label("DoorRadius","找门半径（米）","Door search radius (m)","Радиус поиска дверей (м)"),
+    help=label("DoorRadiusHelp","默认 20 米。按直线距离限制门高亮和任务标记，不影响上锁物件高亮。",
+        "Default 20 m. Limits door highlights and quest markers by direct distance. Does not limit lock highlights.",
+        "По умолчанию 20 м. Ограничивает подсветку дверей и метки задания по прямой. Не ограничивает подсветку запертых объектов."),
+    valueOptions=dict(sourceType="ModSettingFloat",min=1,max=100,step=1)))
+toggle("Doors",("高亮换场景门","Highlight load doors","Подсвечивать двери перехода"),
+       ("仅高亮带传送目的地的门。","Only doors linked to another area glow.","Только двери, ведущие в другую зону."))
+toggle("Markers",("将换场景门标为任务目标","Track load doors as quest targets","Показывать двери перехода как цели задания"),
+       ("标记找门半径内的换场景门，无需开启高亮。","Mark load doors within the search radius. Independent of highlights.","Двери перехода в радиусе поиска. Работает без подсветки."))
 section(label("Keys","快捷键","Hotkeys","Горячие клавиши"))
 key("OpenMenu",label("Menu","打开眼球机菜单","Open Eyebot menu","Открыть меню глазобота"),
     label("MenuHelp","支持组合键，无需携带遥控器。","Supports key combinations. No remote required.","Можно назначить сочетание клавиш. Пульт не нужен."))
@@ -57,16 +73,21 @@ def render(data, lang=None):
             s=s.replace(json.dumps(token),json.dumps(values[lang],ensure_ascii=False))
     return (s+"\n").encode("utf-8")
 
-files={"config.json":config,"keybinds.json":keys}
-for file, data in files.items():
-    (out/base/file).write_bytes(render(data))
-(out/base/"settings.ini").write_bytes(b"[Gather]\r\nfCorpseRadius=10000.000000\r\n")
+# The MCM list has one fixed title. Each page binds the same controls.
+for language, title in enumerate(("设置", "Settings", "Настройки")):
+    fn, caption, hint = (
+        ("UseChinese", "切换功能语言为中文", "将眼球机菜单、提示、报告、遥控器、仓库和找门任务切换为中文。"),
+        ("UseEnglish", "Use English in game", "Use English for Eyebot menus, notifications, reports, the remote, storage and the door quest."),
+        ("UseRussian", "Использовать русский в игре", "Перевести меню, уведомления, отчёты, пульт, хранилище и задание по поиску дверей на русский язык."),
+    )[language]
+    switch = dict(type="button", text=caption, help=hint, action=action(fn))
+    config["pages"].append(dict(pageDisplayName=title, content=[switch] + json.loads(render(content, language))))
+(out/base/"config.json").write_bytes(render(config))
+(out/base/"keybinds.json").write_bytes(render(keys, 0))
+(out/base/"settings.ini").write_bytes(b"[Main]\r\niLanguage=0\r\n[Gather]\r\nfCorpseRadius=10000.000000\r\n[Guide]\r\nbLocks=0\r\nbDoors=0\r\nbMarkers=0\r\nfDoorRadius=20.000000\r\n")
 translations=out/"Interface/Translations"
 translations.mkdir(parents=True,exist_ok=True)
 for i,code in enumerate(("cn","en","ru")):
     text="".join(f"{token}\t{values[i]}\r\n" for token,values in labels.items())
     (translations/f"{name}_{code}.txt").write_bytes(b"\xff\xfe"+text.encode("utf-16le"))
-    with zipfile.ZipFile(out.parent/f"ALE-MCM-{code}.zip","w",zipfile.ZIP_DEFLATED) as package:
-        for file, data in files.items():
-            package.writestr((base/file).as_posix(),render(data,i))
-(out/"meta.ini").write_text("[General]\ngameName=Fallout4\nmodid=0\nversion=1.4.5\ncategory=\"-1,\"\ninstallationFile=AutoLootEyebot-1.4.5\nnotes=Area collection + nearby bodies\n",encoding="utf-8")
+(out/"meta.ini").write_text("[General]\ngameName=Fallout4\nmodid=0\nversion=1.5.6\ncategory=\"-1,\"\ninstallationFile=AutoLootEyebot-1.5.6\nnotes=Area collection + nearby bodies\n",encoding="utf-8")

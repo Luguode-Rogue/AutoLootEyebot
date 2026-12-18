@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <algorithm>
+#include <vector>
 
 using Refs = VMArray<TESObjectREFR*>;
 using Cells = VMArray<TESObjectCELL*>;
@@ -42,7 +43,9 @@ using Indexes = VMArray<SInt32>;
 struct Sample {
     NiPoint3 ref{0,0,0}, root{0,0,0}, body{0,0,0};
     UInt32 cell=0;
-    int kind=0; // 0 absent, 1 root only, 2 skeleton
+    int kind=0; // 0 absent, 1 root only, 2 skeleton, 3 dynamic ragdoll center
+    const char* probe="node";
+    float space=48.f;
 };
 struct Entry {
     UInt32 id=0;
@@ -51,15 +54,24 @@ struct Entry {
     Sample before, immediate, first;
     bool kept=false;
     bool detached=false, bound=false, added=false, rebound=false;
+    bool directWarp=false;
     const char* physics="kept";
     BodyShift correction;
+    bool placed=false;
 };
+static float planar(const NiPoint3& a,const NiPoint3& b) {
+    return std::hypot(a.x-b.x,a.y-b.y);
+}
+static bool inSlot(const NiPoint3& p,const NiPoint3& goal) {
+    return planar(p,goal)<=68.f && p.z>=goal.z-74.f && p.z<=goal.z+76.f;
+}
 // Only numeric evidence survives between main-thread tasks. The VM owns references.
 struct Snapshot {
     UInt32 batch=0, area=0;
     float corpseRadius=0;
     NiPoint3 center{0,0,0};
     std::vector<Entry> rows;
+
 };
 static Snapshot report;
 static Sample readPose(TESObjectREFR* ref) {
@@ -70,6 +82,8 @@ static Sample readPose(TESObjectREFR* ref) {
     auto root=ref->GetObjectRootNode();
     if(!root) return s;
     s.kind=1;
+    float bound=root->m_worldBound.m_fRadius;
+    if(bound>0 && std::isfinite(bound)) s.space=std::clamp(bound*0.65f,44.f,78.f);
     s.body=s.root=root->m_worldTransform.pos;
     for(auto node:{"Pelvis","Spine1","Spine","NPC Pelvis [Pelv]"}) {
         BSAutoFixedString key(node);
@@ -101,6 +115,21 @@ struct GraphLease {
         }
     }
 };
+// Probe only outside transport: the graph is temporarily detached during rebind.
+static Sample observedPose(TESObjectREFR* ref) {
+    auto pose=readPose(ref);
+    if(pose.kind!=1 || !ref->parentCell) return pose;
+    GraphLease lease(ref);
+    float center[3]{};
+    const char* error=lease.valid ? RagdollCenter(lease.ptr,ref->parentCell,center) : "no-manager";
+    if(error) pose.probe=error;
+    else {
+        pose.kind=3;
+        pose.body=NiPoint3(center[0],center[1],center[2]);
+        pose.probe="rigid-center";
+    }
+    return pose;
+}
 // A previous reference-only move may have left the root at the new point
 // and the skeleton hundreds of units away. Translate the pose from its torso.
 static void shiftPose(NiAVObject* obj,const NiPoint3& delta) {
@@ -130,9 +159,18 @@ static void transport(TESObjectREFR* ref,TESObjectCELL* here,Entry& row) {
     auto destination=world(here);
     if(!source || !destination || !world(source)) { row.physics="no-world"; return; }
     GraphLease original(ref);
-    if(!original.valid) { row.physics="no-graph"; return; }
-    removeGraph(original.ptr,&row.detached);
-    if(!row.detached) { row.physics="not-detached"; return; }
+    if(original.valid) removeGraph(original.ptr,&row.detached);
+    if(!row.detached) {
+        // Distant actors and authored corpses may already have a skeleton
+        // but no active graph. No physics was removed, so do not add one.
+        row.physics=original.valid ? "not-detached" : "no-graph";
+        move();
+        if(liveRef(ref) && ref->parentCell && ref->GetObjectRootNode()) {
+            WarpActorModel(ref);
+            row.directWarp=true;
+        }
+        return;
+    }
     move();
     // Never leave a removed graph outside physics across frames.
     GraphLease current(ref);
@@ -160,6 +198,15 @@ static void transport(TESObjectREFR* ref,TESObjectCELL* here,Entry& row) {
 static bool withinReach(const NiPoint3& p,const NiPoint3& center) {
     float dz=p.z-center.z;
     return std::hypot(p.x-center.x,p.y-center.y)<=240.f && dz>=-48.f && dz<=100.f;
+}
+static bool directArrival(const Entry& row, const Sample& pose) {
+    if(!row.directWarp || pose.kind<2 || !pose.cell) return false;
+    // Do not count an already nearby, unmoved torso as a successful warp.
+    // Allow a short fall from the elevated spawn point, but require real XY
+    // progress when the old pose and its assigned point are distinct.
+    const float initial=planar(row.before.body,row.goal);
+    const float remaining=planar(pose.body,row.goal);
+    return remaining<=row.before.space && (initial<=4.f || remaining<initial*0.75f);
 }
 static void writeSample(FILE* f,const char* label,const Sample& s) {
     fprintf(f," %s(cell=%08X kind=%d ref=%.1f,%.1f,%.1f root=%.1f,%.1f,%.1f body=%.1f,%.1f,%.1f)",
@@ -216,8 +263,8 @@ struct Gather final {
                 return;
             }
             NiPoint3 origin(0,0,0);
-            float yaw=0;
-            fixed.Get(&origin.x,0); fixed.Get(&origin.y,1); fixed.Get(&origin.z,2); fixed.Get(&yaw,3);
+
+            fixed.Get(&origin.x,0); fixed.Get(&origin.y,1); fixed.Get(&origin.z,2);
             report.rows.clear();
             report.batch=batch;
             report.area=area;
@@ -261,63 +308,15 @@ struct Gather final {
                 add(actor);
             }
             // Moving an actor can mutate a cell's object list. Finish discovery first.
-            float range[8]{},grade[8]{};
-            std::vector<NiPoint3> spots;
-            for(UInt32 j=0;j<8;++j) {
-                fixed.Get(&range[j],4+j*2);
-                fixed.Get(&grade[j],5+j*2);
-            }
-            for(float ring:{147.f,194.f,100.f}) {
-                for(int j:{0,1,7,2,6,3,5,4}) {
-                    if(range[j]<ring && !(ring==100.f && range[j]>=90.f)) continue;
-                    const float radius=std::min(ring,range[j]);
-                    const float angle=yaw+j*0.785398163f;
-                    spots.emplace_back(origin.x+std::sin(angle)*radius,origin.y+std::cos(angle)*radius,
-                                       origin.z+24.f+grade[j]*radius);
-                }
-            }
-            std::vector<NiPoint3> occupied;
-            std::vector<Entry> plan;
-            plan.reserve(candidates.size());
-            // Reserve every existing pose before assigning the first incoming actor.
-            for(auto& row:candidates) {
-                float dx=row.before.body.x-origin.x, dy=row.before.body.y-origin.y;
-                int sector=(int(std::round((std::atan2(dx,dy)-yaw)/0.785398163f))%8+8)%8;
-                row.kept=row.before.kind && withinReach(row.before.body,origin) && withinReach(row.before.ref,origin)
-                    && std::hypot(dx,dy)<=range[sector] && range[sector]>0;
-                if(row.kept) {
-                    row.goal=row.before.body;
-                    occupied.push_back(row.goal);
-                }
-                plan.push_back(row);
-            }
-            std::vector<float> clearance(spots.size(),1000000.f);
-            std::vector<unsigned> uses(spots.size(),0);
-            auto reservePoint=[&](const NiPoint3& p) {
-                for(size_t i=0;i<spots.size();++i) {
-                    float dx=spots[i].x-p.x, dy=spots[i].y-p.y;
-                    clearance[i]=std::min(clearance[i],dx*dx+dy*dy);
-                }
-            };
-            for(const auto& point:occupied) reservePoint(point);
-            for(auto& row:plan) {
+            // Keep assignments stable on repeated requests, including already nearby actors.
+            std::sort(candidates.begin(),candidates.end(),[](const Entry& a,const Entry& b){
+                return a.id<b.id;
+            });
+            for(const auto& row:candidates) {
                 auto form=LookupFormByID(row.id);
                 if(!form || form->formType!=kFormType_ACHR) continue;
                 auto ref=static_cast<TESObjectREFR*>(form);
-                if(!liveRef(ref) || ref==player || !dead(ref)) continue;
-                if(!row.kept) {
-                    if(spots.empty()) break;
-                    size_t best=0;
-                    for(size_t i=1;i<spots.size();++i) {
-                        if(uses[i]<uses[best] || (uses[i]==uses[best] && clearance[i]>clearance[best])) best=i;
-                    }
-                    row.goal=spots[best];
-                    ++uses[best];
-                    reservePoint(row.goal);
-                }
                 result.Push(&ref);
-                if(!row.kept) transport(ref,here,row);
-                row.immediate=readPose(ref);
                 report.rows.push_back(row);
             }
         } else result.SetNone(true);
@@ -333,6 +332,46 @@ static bool gather(VirtualMachine* vm, UInt32 stack, StaticFunctionTag*, Cells c
 static bool nearby(VirtualMachine*, UInt32 stack, StaticFunctionTag*, Cells cells, UInt32 origin,
                    float x,float y,float sx,float sy) {
     Submit(new Gather(stack,cells,origin,x,y,sx,sy));
+    return true;
+}
+// One task for the entire grid. Floor probes run before any actor is moved.
+struct PlaceGrid {
+    UInt32 stack,batch;
+    Refs refs;
+    Points xyz;
+    void Run() {
+        if(!*g_gameVM || !(*g_gameVM)->m_virtualMachine) return;
+        auto vm=(*g_gameVM)->m_virtualMachine;
+        if(!vm->HasStack(stack)) return;
+        auto player=*g_player;
+        auto here=player?player->parentCell:nullptr;
+        bool ok=here && here->formID==report.area && batch==report.batch &&
+            refs.Length()==report.rows.size() && xyz.Length()==refs.Length()*3;
+        for(UInt32 i=0;ok && i<refs.Length();++i) {
+            auto& row=report.rows[i];
+            xyz.Get(&row.goal.x,3*i); xyz.Get(&row.goal.y,3*i+1); xyz.Get(&row.goal.z,3*i+2);
+            TESObjectREFR* ref=nullptr;
+            refs.Get(&ref,i);
+            if(!liveRef(ref) || ref->formID!=row.id || ref->formType!=kFormType_ACHR ||
+               !ref->parentCell || (ref->parentCell!=here && (!here->worldSpace ||
+               ref->parentCell->worldSpace!=here->worldSpace)) || !dead(ref)) {
+                row.physics="source-changed";
+                continue;
+            }
+            row.before=observedPose(ref);
+            row.placed=true;
+            row.kept=row.before.kind>=2 && planar(row.before.body,row.goal)<24.f &&
+                inSlot(row.before.body,row.goal) && inSlot(row.before.ref,row.goal);
+            if(!row.kept) transport(ref,here,row);
+            row.immediate=readPose(ref);
+        }
+        VMValue value;
+        value.SetBool(ok);
+        vm->ResumeStack(stack,&value);
+    }
+};
+static bool placeGrid(VirtualMachine*,UInt32 stack,StaticFunctionTag*,Refs refs,UInt32 batch,Points xyz) {
+    Submit(new PlaceGrid{stack,batch,refs,xyz});
     return true;
 }
 struct Inspect final {
@@ -369,44 +408,58 @@ struct Inspect final {
             else fprintf(f,"batch=%u size=%u center=%.1f,%.1f,%.1f player=%.1f,%.1f,%.1f\n",
                 batch,refs.Length(),report.center.x,report.center.y,report.center.z,player->pos.x,player->pos.y,player->pos.z);
         }
+
+        std::vector<bool> adjust(refs.Length(),false);
+        if(pass==1) {
+
+            // Freeze the whole first observation before submitting physics changes.
+            for(UInt32 i=0;i<refs.Length();++i) {
+                auto& row=report.rows[i];
+                TESObjectREFR* r=nullptr;
+                refs.Get(&r,i);
+                if(!liveRef(r) || r->formID!=row.id || r->formType!=kFormType_ACHR ||
+                    !sameWorld(r->parentCell) || !dead(r)) continue;
+                row.first=observedPose(r);
+                if(row.first.kind<2) continue;
+                const auto& p=row.first.body;
+                adjust[i]=row.placed && (row.kept || row.directWarp || row.rebound) &&
+                    (!inSlot(p,row.goal) || planar(p,row.goal)>30.f);
+            }
+        }
+
         for(UInt32 i=0;i<refs.Length();++i) {
             auto& row=report.rows[i];
             TESObjectREFR* r=nullptr;
             refs.Get(&r,i);
             bool valid=liveRef(r) && r->formID==row.id && r->formType==kFormType_ACHR && dead(r);
-            Sample now=valid?readPose(r):Sample{};
-            if(pass==1) {
-                row.first=now;
-                // The immediate sample includes our scene-node writes. Only the
-                // following physics tick can reveal a ragdoll still at its source.
-                if(valid && sameWorld(r->parentCell) && !row.kept && row.rebound &&
-                   row.before.kind==2 && now.kind==2 && !withinReach(now.body,report.center) &&
-                   withinReach(now.body,row.before.body) && withinReach(row.immediate.body,report.center)) {
-                    GraphLease lease(r);
-                    const float from[]{now.body.x,now.body.y,now.body.z};
-                    const float to[]{row.goal.x,row.goal.y,row.goal.z};
-                    row.correction=lease.valid ? ShiftRagdoll(lease.ptr,r->parentCell,from,to) : BodyShift{"no-manager"};
-                }
+            Sample now=valid?(pass==1 ? row.first : observedPose(r)):Sample{};
+            if(pass==1 && adjust[i] && valid && sameWorld(r->parentCell)) {
+                GraphLease lease(r);
+                const float from[]{now.body.x,now.body.y,now.body.z};
+                const float to[]{row.goal.x,row.goal.y,row.goal.z};
+                row.correction=lease.valid ? ShiftRagdoll(lease.ptr,r->parentCell,from,to) : BodyShift{"no-manager"};
             }
             const char* state="invalid";
             if(row.kept) ++counts[2];
             auto cell=valid?r->parentCell:nullptr;
-            if(!sameWorld(cell)) ++counts[7];
+            if(!row.placed || !sameWorld(cell)) ++counts[7];
             else if(!now.kind) {++counts[3];state="unloaded";}
             else {
-                bool confirmed=now.kind==2 && (row.kept || row.rebound);
+                bool confirmed=now.kind>=2 && (row.kept || row.rebound || directArrival(row,now));
                 if(confirmed && withinReach(now.body,player->pos) && withinReach(now.ref,player->pos)) ++counts[1];
-                if(withinReach(now.body,report.center) && withinReach(now.ref,report.center)) {
-                    if(confirmed) {++counts[0];state="at-center"; arrived.push_back(i);}
+                if(inSlot(now.body,row.goal) && inSlot(now.ref,row.goal)) {
+                    if(confirmed) {++counts[0];state="in-slot"; arrived.push_back(i);}
                     else {++counts[7];state="unconfirmed";}
                 }
-                else if(row.first.kind && withinReach(row.first.body,report.center)) {++counts[5];state="drifted";}
-                else if(withinReach(now.ref,report.center)) {++counts[4];state="model-away";}
+                else if(row.first.kind && inSlot(row.first.body,row.goal)) {++counts[5];state="drifted";}
+                else if(inSlot(now.ref,row.goal)) {++counts[4];state="model-away";}
                 else {++counts[6];state="away";}
             }
             if(f) {
                 fprintf(f,"%08X %s kept=%d target=%.1f,%.1f,%.1f",row.id,state,row.kept,row.goal.x,row.goal.y,row.goal.z);
+                fprintf(f," slot=%u slotError=%.1f",i+1,planar(now.body,row.goal));
                 fprintf(f," physics=%s remove=%d bind=%d add=%d",row.physics,row.detached,row.bound,row.added);
+                fprintf(f," directWarp=%d probes=%s/%s/%s",row.directWarp,row.before.probe,row.first.probe,now.probe);
                 fprintf(f," correction=%s submittedBodies=%u",row.correction.status,row.correction.submitted);
                 fprintf(f," scope=%s refXY=%.1f bodyXY=%.1f",row.before.cell==report.area?"cell":
                     row.refDistance<=report.corpseRadius?"radius":"pose",row.refDistance,row.bodyDistance);
@@ -418,7 +471,7 @@ struct Inspect final {
             }
         }
         if(f && fclose(f)!=0) counts[8]=1;
-        if(pass==2) report.rows.clear();
+        if(pass==2) { report.rows.clear();  }
         for(auto& v:counts) result.Push(&v);
         // Only confirmed arrivals can join the automatic departure queue.
         if(pass==2) for(auto& index:arrived) result.Push(&index);
@@ -431,7 +484,118 @@ static bool inspect(VirtualMachine*,UInt32 stack,StaticFunctionTag*,Refs refs,UI
     Submit(new Inspect(stack,refs,batch,pass));
     return true;
 }
+struct SelectRefs {
+    UInt32 stack;
+    Refs refs;
+    UInt32 mode;
+    void Run() {
+        if(!*g_gameVM || !(*g_gameVM)->m_virtualMachine) return;
+        auto vm=(*g_gameVM)->m_virtualMachine;
+        if(!vm->HasStack(stack)) return;
+        Refs result;
+        if(mode==2) {
+            std::vector<void*> boxes;
+            if(MerchantRefs(boxes)) {
+                for(auto ptr:boxes) {
+                    auto ref=static_cast<TESObjectREFR*>(ptr);
+                    result.Push(&ref);
+                }
+            }
+        } else {
+            for(UInt32 i=0;i<refs.Length();++i) {
+                TESObjectREFR* ref=nullptr;
+                refs.Get(&ref,i);
+                if(!ref || !ref->baseForm) continue;
+                if(mode==1) {
+                    if(ref->baseForm->formType==kFormType_CONT) result.Push(&ref);
+                    continue;
+                }
+                // Return exclusions only. Transfer still checks current state and ownership.
+                if(!liveRef(ref) || ref==*g_player ||
+                   (ref->formType==kFormType_ACHR && !dead(ref)) ||
+                   (ref->parentCell && lootType(ref->baseForm->formType) && CrimeToActivate(ref)))
+                    result.Push(&ref);
+            }
+        }
+        VMValue value;
+        PackValue(&value,&result,vm);
+        vm->ResumeStack(stack,&value);
+    }
+};
+static bool selectRefs(VirtualMachine*,UInt32 stack,StaticFunctionTag*,Refs refs,UInt32 mode) {
+    Submit(new SelectRefs{stack,refs,mode});
+    return true;
+}
+// Mode 0: loaded locked objects, 1: visible teleport doors, 2: all teleport doors.
+struct GuideScan {
+    UInt32 stack,area,mode;
+    Cells cells;
+    float meters=20.f;
+    void Run() {
+        if(!*g_gameVM || !(*g_gameVM)->m_virtualMachine) return;
+        auto vm=(*g_gameVM)->m_virtualMachine;
+        if(!vm->HasStack(stack)) return;
+        auto player=*g_player;
+        auto here=player?player->parentCell:nullptr;
+        Refs result;
+        std::unordered_set<UInt32> seen;
+        const float radius=DoorRadiusUnits(meters);
+        auto scan=[&](TESObjectCELL* cell) {
+            if(!cell || !cell->objectList.entries) return;
+            for(UInt32 j=0;j<cell->objectList.count;++j) {
+                auto ref=cell->objectList[j];
+                if(!liveRef(ref) || !ref->baseForm ||
+                   (mode && ref->baseForm->formType!=kFormType_DOOR) ||
+                   (!mode && !ref->extraDataList && ref->baseForm->formType!=kFormType_TERM)) continue;
+                if(mode) {
+                    const float dx=ref->pos.x-player->pos.x, dy=ref->pos.y-player->pos.y, dz=ref->pos.z-player->pos.z;
+                    if(dx*dx+dy*dy+dz*dz>radius*radius) continue;
+                }
+                if(GuideMatch(ref,mode!=0) && (mode==2 || ref->GetObjectRootNode()) &&
+                   seen.insert(ref->formID).second) result.Push(&ref);
+            }
+        };
+        if(here && here->formID==area) {
+            scan(here);
+            if(here->worldSpace && !(here->flags & TESObjectCELL::kFlag_IsInterior)) {
+                for(UInt32 i=0;i<cells.Length();++i) {
+                    TESObjectCELL* cell=nullptr;
+                    cells.Get(&cell,i);
+                    if(cell && cell!=here && cell->worldSpace==here->worldSpace &&
+                       !(cell->flags & TESObjectCELL::kFlag_IsInterior)) scan(cell);
+                }
+            }
+        }
+        VMValue value;
+        PackValue(&value,&result,vm);
+        vm->ResumeStack(stack,&value);
+    }
+};
+static bool guideScan(VirtualMachine*,UInt32 stack,StaticFunctionTag*,Cells cells,UInt32 area,UInt32 mode) {
+    Submit(new GuideScan{stack,area,mode,cells});
+    return true;
+}
+static bool doorScan(VirtualMachine*,UInt32 stack,StaticFunctionTag*,Cells cells,UInt32 area,UInt32 mode,float meters) {
+    Submit(new GuideScan{stack,area,mode,cells,meters});
+    return true;
+}
+static bool applyLabels(VirtualMachine*, UInt32 stack, StaticFunctionTag*, UInt32 language) {
+    QueueTask([stack, language] {
+        if (!*g_gameVM || !(*g_gameVM)->m_virtualMachine) return;
+        auto vm = (*g_gameVM)->m_virtualMachine;
+        if (!vm->HasStack(stack)) return;
+        VMValue value;
+        value.SetBool(ApplyLabels(language));
+        vm->ResumeStack(stack, &value);
+    });
+    return true;
+}
 bool BindFunctions(VirtualMachine* vm) {
+    vm->RegisterFunction(new LatentNativeFunction1<StaticFunctionTag,bool,UInt32>("ApplyLabels","ALE_Batch",applyLabels,vm));
+    vm->RegisterFunction(new LatentNativeFunction4<StaticFunctionTag,Refs,Cells,UInt32,UInt32,float>("DoorScan","ALE_Batch",doorScan,vm));
+    vm->RegisterFunction(new LatentNativeFunction3<StaticFunctionTag,Refs,Cells,UInt32,UInt32>("GuideScan","ALE_Batch",guideScan,vm));
+    vm->RegisterFunction(new LatentNativeFunction3<StaticFunctionTag,bool,Refs,UInt32,Points>("PlaceGrid","ALE_Batch",placeGrid,vm));
+    vm->RegisterFunction(new LatentNativeFunction2<StaticFunctionTag,Refs,Refs,UInt32>("SelectRefs","ALE_Batch",selectRefs,vm));
     vm->RegisterFunction(new LatentNativeFunction6<StaticFunctionTag,Refs,Cells,UInt32,float,float,float,float>("Nearby","ALE_Batch",nearby,vm));
     vm->RegisterFunction(new LatentNativeFunction5<StaticFunctionTag,Refs,Cells,Actors,UInt32,UInt32,Points>("Gather","ALE_Batch",gather,vm));
     vm->RegisterFunction(new LatentNativeFunction3<StaticFunctionTag,Indexes,Refs,UInt32,UInt32>("Inspect","ALE_Batch",inspect,vm));
