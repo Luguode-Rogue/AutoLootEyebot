@@ -52,7 +52,7 @@ try {
     python -B mcm.py $stage
     if ($Package) {
         New-Item -ItemType Directory -Force -Path 'Packages' | Out-Null
-        $archive = Join-Path $PSScriptRoot 'Packages/AutoLootEyebot-1.5.6-CommonLibF4-1.10.163.zip'
+        $archive = Join-Path $PSScriptRoot 'Packages/AutoLootEyebot-1.5.18-CommonLibF4-1.10.163.zip'
         Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
         Get-FileHash $archive
     } else {

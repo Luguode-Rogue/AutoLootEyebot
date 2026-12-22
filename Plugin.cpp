@@ -24,6 +24,11 @@
 #include <RE/T/TESQuest.h>
 #include <RE/B/BGSQuestObjective.h>
 #include <RE/T/TESObjectCONT.h>
+#include <RE/B/BGSInventoryList.h>
+#include <RE/T/TESBoundObject.h>
+#include <RE/B/BGSKeyword.h>
+#include <RE/B/BGSListForm.h>
+#include <RE/T/TESFullName.h>
 #include <RE/A/AlchemyItem.h>
 #include <RE/E/EffectSetting.h>
 
@@ -69,7 +74,7 @@ static bool supported(const F4SE::QueryInterface* api)
 
 extern "C" __declspec(dllexport) bool F4SEPlugin_Query(const F4SE::QueryInterface* api, F4SE::PluginInfo* info)
 {
-    *info = { F4SE::PluginInfo::kVersion, "ALE_Batch", 12 };
+    *info = { F4SE::PluginInfo::kVersion, "ALE_Batch", 20 };
     return supported(api);
 }
 
@@ -116,9 +121,174 @@ bool GuideMatch(void* object, bool door)
     return lock && (lock->flags & static_cast<std::uint8_t>(RE::REFR_LOCK::Flags::kLocked));
 }
 
+bool MatchesTag(void* ref, std::uint32_t tag)
+{
+    auto* keys = RE::TESForm::GetFormByID<RE::BGSListForm>(tag);
+    if (!keys) return false;
+    for (auto* item : keys->arrayOfForms) {
+        auto* kw = item ? item->As<RE::BGSKeyword>() : nullptr;
+        if (kw && static_cast<RE::TESObjectREFR*>(ref)->HasKeywordHelper(kw,nullptr)) return true;
+    }
+    return false;
+}
+
 bool CrimeToActivate(void* ref)
 {
     return static_cast<RE::TESObjectREFR*>(ref)->IsCrimeToActivate();
+}
+
+// A positive Papyrus GetItemCount can come from fixed CONT entries before
+// the reference has a runtime list. F4SE GetInventoryItems only reads that
+// list. Use the engine's initializer (1.10.163 TESObjectREFR slot A7 in the
+// pinned CommonLibF4 header) once, never reset/rebuild an existing inventory.
+std::int32_t PrepareContainerInventory(std::uint32_t id)
+{
+    auto* ref = RE::TESForm::GetFormByID<RE::TESObjectREFR>(id);
+    if (!ref || !ref->GetParentCell() || ref->IsDeleted() || ref->IsDisabled()) return -1;
+    auto* object = ref->GetObjectReference();
+    auto* base = object ? object->As<RE::TESObjectCONT>() : nullptr;
+    if (!base) return -2;
+    if (ref->inventoryList) return 0;
+    if (!base->numContainerObjects || !base->containerObjects) return -3;
+    for (std::uint32_t i = 0; i < base->numContainerObjects; ++i) {
+        auto* entry = base->containerObjects[i];
+        if (!entry || !entry->obj || entry->obj->GetFormType() == RE::ENUM_FORM_ID::kLVLI)
+            return -4;  // never reroll leveled stock
+    }
+    ref->CreateInventoryList(static_cast<const RE::TESContainer*>(base));
+    return ref->inventoryList ? 1 : -5;
+}
+
+// Keep Portable's base form rules. Ambiguous instances stay with the
+// Papyrus checks, including GardenOfEden2's original-reference lookup.
+// Inspect the base record, not the transient 3D state of a streamed reference.
+static const char* ModelBlockReason(const RE::TESModel& model)
+{
+    const char* path = model.GetModel();
+    if (!path || !*path) return "no-model";
+    std::string_view name(path);
+    if (name.size() < 4 || _stricmp(path + name.size() - 4, ".nif") != 0) return "non-nif";
+    bool markerDirectory = false;
+    while (!name.empty()) {
+        auto slash = name.find_first_of("/\\");
+        auto part = name.substr(0, slash);
+        auto matches = [&](std::string_view token) {
+            return part.size() == token.size() && !_strnicmp(part.data(), token.data(), token.size());
+        };
+        if (matches("EditorMarkers")) markerDirectory = true;
+        if (matches("ContainerMarker.nif")) return "container-marker";
+        if (matches("XMarker.nif") || matches("XMarkerHeading.nif")) return "x-marker";
+        if (slash == std::string_view::npos) break;
+        name.remove_prefix(slash + 1);
+    }
+    return markerDirectory ? "editor-marker" : nullptr;
+}
+
+const char* LootProtectionReason(void* object)
+{
+    auto* form = static_cast<RE::TESForm*>(object);
+    if (!form) return "missing-base";
+    if (auto* keys = form->As<RE::BGSKeywordForm>()) {
+        if (keys->HasKeywordString("BobbleheadKeyword")) return "BobbleheadKeyword";
+    }
+    if (auto* armor = form->As<RE::TESObjectARMO>())
+        return ModelBlockReason(armor->worldModel[0]) && ModelBlockReason(armor->worldModel[1]) ?
+            "no-usable-armor-model" : nullptr;
+    auto* model = form->As<RE::TESModel>();
+    return model ? ModelBlockReason(*model) : "no-model-component";
+}
+
+bool ProtectedLoot(void* object)
+{
+    return LootProtectionReason(object) != nullptr;
+}
+
+static bool BatchEligible(RE::TESBoundObject* form, RE::AlchemyItem* remote)
+{
+    if (ProtectedLoot(form)) return false;
+    using F = RE::ENUM_FORM_ID;
+    switch (form->GetFormType()) {
+    case F::kARMO:
+        if (RE::TESFullName::GetFullName(*form).empty()) return false;
+        [[fallthrough]];
+    case F::kAMMO: case F::kWEAP: return form->GetPlayable(nullptr);
+    case F::kALCH: return remote && form != remote;
+    case F::kMISC: case F::kBOOK: case F::kKEYM: case F::kNOTE:
+    case F::kOMOD: case F::kINGR: return true;
+    default: return false;
+    }
+}
+
+static bool NeedsInstanceCheck(const RE::ExtraDataList* extra)
+{
+    using E = RE::EXTRA_DATA_TYPE;
+    return extra && (extra->HasType(E::kOwnership) || extra->HasType(E::kOriginalReference) ||
+        extra->HasType(E::kReferenceHandle) || extra->HasType(E::kAliasInstanceArray) ||
+        extra->HasType(E::kFromAlias) || extra->HasType(E::kPromotedRef) ||
+        extra->HasType(E::kPlayerCrimeList));
+}
+
+// FO4 1.10.163, pinned CommonLibF4 TESObjectREFR::RemoveItem (slot 6D).
+// Never retain inventory iterators or locks across engine transfers.
+std::vector<std::int32_t> StoreMaterials(std::uint32_t source, std::uint32_t bin, bool theft, std::uint32_t reservedID)
+{
+    auto* src = RE::TESForm::GetFormByID<RE::TESObjectREFR>(source);
+    auto* dst = RE::TESForm::GetFormByID<RE::TESObjectREFR>(bin);
+    if (!src || !dst || src == dst || !src->GetParentCell() ||
+        src->IsDeleted() || src->IsDisabled() || dst->IsDeleted()) return {0, -1, 0, 0};
+    const bool body = src->Is(RE::ENUM_FORM_ID::kACHR);
+    auto* base = src->GetObjectReference();
+    if (!body && (!base || !base->Is(RE::ENUM_FORM_ID::kCONT))) return {0, -3, 0, 0};
+    if (!body && ProtectedLoot(base)) return {0, 1, 0, 0};
+    auto blocked = [&] {
+        if (!theft && src->IsCrimeToActivate()) return true;
+        if (body) return !src->IsDead(false);
+        auto* lock = src->GetLock();
+        return lock && (lock->flags & static_cast<std::uint8_t>(RE::REFR_LOCK::Flags::kLocked));
+    };
+    if (blocked()) return {0, 1, 0, 0};
+    // A missing list can still have fixed template stock. Leave that case
+    // to the existing positive-count / PrepareInventory sequence.
+    if (!src->inventoryList) return {0, 0, 0, 0};
+    auto* remote = RE::TESDataHandler::GetSingleton()->LookupForm<RE::AlchemyItem>(0x808, "AutoLootEyebot.esp");
+    std::vector<RE::TESBoundObject*> forms;
+    {
+        RE::BSAutoReadLock lock(src->inventoryList->rwLock);
+        for (auto& entry : src->inventoryList->data)
+            if (entry.object && entry.object->GetFormID() != reservedID && BatchEligible(entry.object, remote)) forms.push_back(entry.object);
+    }
+    std::int32_t total = 0;
+    for (auto* form : forms) {
+        if (blocked()) return {total, 1, 0, 0};
+        std::int32_t count = 0;
+        {
+            RE::BSAutoReadLock lock(src->inventoryList->rwLock);
+            for (auto& entry : src->inventoryList->data) {
+                if (entry.object != form) continue;
+                auto* stack = entry.stackData.get();
+                if (!stack || stack->nextStack || NeedsInstanceCheck(stack->extra.get()) ||
+                    entry.IsQuestObject(0)) break;
+                count = static_cast<std::int32_t>(stack->count);
+                break;
+            }
+        }
+        if (count <= 0) continue;
+        auto stored = [&] { return dst->inventoryList ? dst->inventoryList->GetItemCount(form) : 0u; };
+        const auto before = stored();
+        RE::TESObjectREFR::RemoveItemData transfer(form, count);
+        transfer.reason = RE::ITEM_REMOVE_REASON::kStoreContainer;
+        transfer.otherContainer = dst;
+        transfer.stackData.push_back(0);
+        src->RemoveItem(transfer);
+        const auto delta = static_cast<std::int32_t>(stored() - before);
+        if (delta > 0) total += delta;
+        if (delta != count) return {total, -2, static_cast<std::int32_t>(form->GetFormID()), delta};
+    }
+    if (total > 0 && src->inventoryList) {
+        RE::BSAutoReadLock lock(src->inventoryList->rwLock);
+        if (src->inventoryList->data.empty()) return {total, 2, 0, 0};
+    }
+    return {total, 0, 0, 0};
 }
 
 bool MerchantRefs(std::vector<void*>& refs)

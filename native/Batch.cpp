@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <algorithm>
 #include <vector>
 
@@ -14,7 +15,13 @@ using Refs = VMArray<TESObjectREFR*>;
 using Cells = VMArray<TESObjectCELL*>;
 using Actors = VMArray<Actor*>;
 
-static bool lootType(UInt32 kind) {
+// Fallout4.esm MirelurkEgg_Harvestable only. Hatching eggs are separate activators.
+static bool harvestEgg(TESForm* base) {
+    return base->formType == kFormType_ACTI && base->formID == 0x001715CD;
+}
+static bool lootType(TESForm* base) {
+    if (harvestEgg(base)) return true;
+    const auto kind = base->formType;
     switch (kind) {
     case kFormType_NPC_: case kFormType_CONT: case kFormType_FLOR:
     case kFormType_WEAP: case kFormType_ARMO: case kFormType_AMMO:
@@ -199,6 +206,18 @@ static bool withinReach(const NiPoint3& p,const NiPoint3& center) {
     float dz=p.z-center.z;
     return std::hypot(p.x-center.x,p.y-center.y)<=240.f && dz>=-48.f && dz<=100.f;
 }
+// Extra extension candidates must have reached their assigned position before
+// physics displaced them. Never qualify an unmoved nearby corpse by distance alone.
+static bool nearbyDelivery(const Entry& row, const Sample& now, const NiPoint3& player) {
+    if (row.kept || !(row.rebound || row.directWarp) || now.kind < 2) return false;
+    auto reached = [&](const Sample& s) {
+        return s.kind >= 2 && inSlot(s.ref, row.goal) && inSlot(s.body, row.goal);
+    };
+    auto close = [&](const NiPoint3& p) {
+        return planar(p, player) <= 1024.f && std::abs(p.z-player.z) <= 256.f;
+    };
+    return (reached(row.immediate) || reached(row.first)) && close(now.body) && close(now.ref);
+}
 static bool directArrival(const Entry& row, const Sample& pose) {
     if(!row.directWarp || pose.kind<2 || !pose.cell) return false;
     // Do not count an already nearby, unmoved torso as a successful warp.
@@ -226,6 +245,7 @@ struct Gather final {
         : stack(s), grid(c), extra(a), area(origin),batch(seq),fixed(coords) {}
     Gather(UInt32 s, Cells& c, UInt32 origin, float px, float py, float startX, float startY)
         : stack(s), grid(c), area(origin), scanOnly(true), x(px), y(py), sx(startX), sy(startY) {}
+    UInt32 tag = 0;
     void neighbours(TESObjectCELL* here, Refs& result) {
         if (here->formID != area || !here->worldSpace || (here->flags & TESObjectCELL::kFlag_IsInterior)) return;
         const float vx=sx-x, vy=sy-y, square=vx*vx+vy*vy;
@@ -236,13 +256,14 @@ struct Gather final {
                (cell->flags & TESObjectCELL::kFlag_IsInterior) || !cell->objectList.entries) continue;
             for(UInt32 j=0;j<cell->objectList.count;++j) {
                 auto ref=cell->objectList[j];
-                if(!liveRef(ref) || !ref->baseForm || !lootType(ref->baseForm->formType)) continue;
+                if(!liveRef(ref) || !ref->baseForm) continue;
                 float dx=ref->pos.x-x, dy=ref->pos.y-y;
                 if(square>0) {
                     float t=std::clamp((dx*vx+dy*vy)/square,0.f,1.f);
                     dx-=t*vx; dy-=t*vy;
                 }
-                if(dx*dx+dy*dy<=2048.f*2048.f) result.Push(&ref);
+                if(dx*dx+dy*dy<=2048.f*2048.f &&
+                   (lootType(ref->baseForm) || (tag && MatchesTag(ref,tag)))) result.Push(&ref);
             }
         }
     }
@@ -400,9 +421,10 @@ struct Inspect final {
         }
         // matched, near player, retained, unloaded, pose split, drifted, unmoved, invalid, log error
         SInt32 counts[9]={};
-        std::vector<SInt32> arrived;
+        const bool finalPass = pass==2 || pass==3;
+        std::vector<SInt32> arrived, displaced;
         FILE* f=nullptr;
-        if(pass==2) {
+        if(finalPass) {
             fopen_s(&f,"AutoLootEyebot-batch.log","a");
             if(!f) counts[8]=1;
             else fprintf(f,"batch=%u size=%u center=%.1f,%.1f,%.1f player=%.1f,%.1f,%.1f\n",
@@ -439,6 +461,7 @@ struct Inspect final {
                 const float to[]{row.goal.x,row.goal.y,row.goal.z};
                 row.correction=lease.valid ? ShiftRagdoll(lease.ptr,r->parentCell,from,to) : BodyShift{"no-manager"};
             }
+            bool extra=false;
             const char* state="invalid";
             if(row.kept) ++counts[2];
             auto cell=valid?r->parentCell:nullptr;
@@ -454,6 +477,11 @@ struct Inspect final {
                 else if(row.first.kind && inSlot(row.first.body,row.goal)) {++counts[5];state="drifted";}
                 else if(inSlot(now.ref,row.goal)) {++counts[4];state="model-away";}
                 else {++counts[6];state="away";}
+                if(pass==3 && !(inSlot(now.body,row.goal) && inSlot(now.ref,row.goal)) &&
+                   nearbyDelivery(row,now,player->pos)) {
+                    extra=true;
+                    displaced.push_back(i);
+                }
             }
             if(f) {
                 fprintf(f,"%08X %s kept=%d target=%.1f,%.1f,%.1f",row.id,state,row.kept,row.goal.x,row.goal.y,row.goal.z);
@@ -463,6 +491,7 @@ struct Inspect final {
                 fprintf(f," correction=%s submittedBodies=%u",row.correction.status,row.correction.submitted);
                 fprintf(f," scope=%s refXY=%.1f bodyXY=%.1f",row.before.cell==report.area?"cell":
                     row.refDistance<=report.corpseRadius?"radius":"pose",row.refDistance,row.bodyDistance);
+                fprintf(f," nearbyExtra=%d",extra);
                 writeSample(f,"before",row.before);
                 writeSample(f,"immediate",row.immediate);
                 writeSample(f,"early",row.first);
@@ -471,10 +500,11 @@ struct Inspect final {
             }
         }
         if(f && fclose(f)!=0) counts[8]=1;
-        if(pass==2) { report.rows.clear();  }
+        if(finalPass) { report.rows.clear();  }
         for(auto& v:counts) result.Push(&v);
         // Only confirmed arrivals can join the automatic departure queue.
-        if(pass==2) for(auto& index:arrived) result.Push(&index);
+        if(finalPass) for(auto& index:arrived) result.Push(&index);
+        if(pass==3) for(auto& index:displaced) result.Push(&index);
         VMValue value;
         PackValue(&value,&result,vm);
         vm->ResumeStack(stack,&value);
@@ -484,16 +514,57 @@ static bool inspect(VirtualMachine*,UInt32 stack,StaticFunctionTag*,Refs refs,UI
     Submit(new Inspect(stack,refs,batch,pass));
     return true;
 }
+// This matches the button indexes in ALE_CollectHome. Filtering happens
+// before probing ownership/death so a category never scans unrelated stock.
+enum class LootScope : UInt32 { all, home, bodies, containers, loose, plants, regular };
+enum class SourceKind : UInt32 { actor, loose, container, plant };
+
+static SourceKind sourceKind(TESObjectREFR* ref)
+{
+    if (ref->formType == kFormType_ACHR) return SourceKind::actor;
+    if (ref->baseForm->formType == kFormType_CONT) return SourceKind::container;
+    if (ref->baseForm->formType == kFormType_FLOR || harvestEgg(ref->baseForm)) return SourceKind::plant;
+    return SourceKind::loose;
+}
+
+static bool selected(LootScope scope, SourceKind kind)
+{
+    switch (scope) {
+    case LootScope::all:
+    case LootScope::regular: return true;
+    case LootScope::home: return kind != SourceKind::actor;
+    case LootScope::bodies: return kind == SourceKind::actor;
+    case LootScope::containers: return kind == SourceKind::container;
+    case LootScope::loose: return kind == SourceKind::loose;
+    case LootScope::plants: return kind == SourceKind::plant;
+    }
+    return false;
+}
+
+static bool nearbyTagged(VirtualMachine*, UInt32 stack, StaticFunctionTag*, Cells cells, UInt32 origin,
+                         float x,float y,float sx,float sy,UInt32 tag) {
+    auto job = new Gather(stack,cells,origin,x,y,sx,sy);
+    job->tag = tag;
+    Submit(job);
+    return true;
+}
 struct SelectRefs {
     UInt32 stack;
     Refs refs;
     UInt32 mode;
+    UInt32 tag = 0;
     void Run() {
         if(!*g_gameVM || !(*g_gameVM)->m_virtualMachine) return;
         auto vm=(*g_gameVM)->m_virtualMachine;
         if(!vm->HasStack(stack)) return;
         Refs result;
-        if(mode==2) {
+        if (tag) {
+            for (UInt32 i=0; i<refs.Length(); ++i) {
+                TESObjectREFR* ref=nullptr;
+                refs.Get(&ref,i);
+                if (liveRef(ref) && ref->baseForm && MatchesTag(ref,tag)) result.Push(&ref);
+            }
+        } else if(mode==2) {
             std::vector<void*> boxes;
             if(MerchantRefs(boxes)) {
                 for(auto ptr:boxes) {
@@ -502,19 +573,91 @@ struct SelectRefs {
                 }
             }
         } else {
-            for(UInt32 i=0;i<refs.Length();++i) {
-                TESObjectREFR* ref=nullptr;
-                refs.Get(&ref,i);
-                if(!ref || !ref->baseForm) continue;
-                if(mode==1) {
-                    if(ref->baseForm->formType==kFormType_CONT) result.Push(&ref);
+            const bool manual = mode >= 10;
+            const auto scope = manual ? static_cast<LootScope>((mode - 10) / 2) : LootScope::all;
+            const bool theft = mode == 4 || (manual && (mode & 1));
+            std::vector<std::pair<float, UInt32>> bodies;
+            std::vector<UInt32> ordered[4];
+            const bool collecting = manual || mode == 3 || mode == 4;
+            std::string report;
+            UInt32 rejected = 0;
+            auto skip = [&](TESObjectREFR* ref, UInt32 index, const char* reason) {
+                if (!collecting) return;
+                ++rejected;
+                char line[192];
+                sprintf_s(line, "prefilter skip mode=%u index=%u ref=%08X base=%08X cell=%08X reason=%s\n",
+                    mode, index, ref ? ref->formID : 0u, ref && ref->baseForm ? ref->baseForm->formID : 0u,
+                    ref && ref->parentCell ? ref->parentCell->formID : 0u, reason);
+                report += line;
+            };
+            for (UInt32 i = 0; i < refs.Length(); ++i) {
+                TESObjectREFR* ref = nullptr;
+                refs.Get(&ref, i);
+                if (!ref) { skip(ref,i,"missing-ref"); continue; }
+                if (!ref->baseForm) {
+                    if (mode == 3 || mode == 4 || manual) result.Push(&ref);
                     continue;
                 }
-                // Return exclusions only. Transfer still checks current state and ownership.
-                if(!liveRef(ref) || ref==*g_player ||
-                   (ref->formType==kFormType_ACHR && !dead(ref)) ||
-                   (ref->parentCell && lootType(ref->baseForm->formType) && CrimeToActivate(ref)))
+                if (mode == 5) {
+                    if (liveRef(ref) && harvestEgg(ref->baseForm)) result.Push(&ref);
+                    continue;
+                }
+                if (mode == 1) {
+                    if (ref->baseForm->formType == kFormType_CONT) result.Push(&ref);
+                    continue;
+                }
+                if (collecting && !lootType(ref->baseForm)) { skip(ref,i,"type"); continue; }
+                const auto kind = sourceKind(ref);
+                if (!selected(scope, kind)) { skip(ref,i,"scope"); continue; }
+                if (scope == LootScope::home && harvestEgg(ref->baseForm)) { skip(ref,i,"home-egg"); continue; }
+                const char* reason = nullptr;
+                if (ref->flags & TESForm::kFlag_IsDeleted) reason = "deleted";
+                else if (ref->flags & TESForm::kFlag_IsDisabled) reason = "disabled";
+                else if (ref == *g_player) reason = "player";
+                else if (kind == SourceKind::loose || kind == SourceKind::container)
+                    reason = LootProtectionReason(ref->baseForm);
+                else if (kind == SourceKind::actor && !dead(ref)) reason = "alive";
+                if (!reason && !theft && ref->parentCell && lootType(ref->baseForm) && CrimeToActivate(ref))
+                    reason = "crime";
+                const bool excluded = reason != nullptr;
+                if (excluded) skip(ref,i,reason);
+                if (manual) {
+                    if (excluded) continue;
+                    if (kind == SourceKind::actor && *g_player) {
+                        const auto& p = (*g_player)->pos;
+                        const float x = ref->pos.x-p.x, y = ref->pos.y-p.y, z = ref->pos.z-p.z;
+                        bodies.emplace_back(x*x+y*y+z*z, i);
+                    } else ordered[static_cast<UInt32>(kind)].push_back(i);
+                } else if (mode == 0 ? excluded : !excluded) {
                     result.Push(&ref);
+                }
+            }
+            // One append per collection, never open a file for each reference.
+            if (collecting) {
+                char summary[128];
+                sprintf_s(summary, "prefilter end manual=%d mode=%u input=%u skipped=%u\n",
+                    int(manual), mode, refs.Length(), rejected);
+                report += summary;
+                FILE* file = nullptr;
+                errno_t error = fopen_s(&file, "AutoLootEyebot-session.log", "a");
+                if (!error) {
+                    if (fwrite(report.data(), 1, report.size(), file) != report.size()) error = errno;
+                    if (fclose(file) != 0) error = errno;
+                }
+                if (error) {
+                    char message[160];
+                    sprintf_s(message, "[ALE] AutoLootEyebot-session.log prefilter write failed mode=%u errno=%d\n", mode, error);
+                    OutputDebugStringA(message);
+                }
+            }
+            std::sort(bodies.begin(), bodies.end());
+            for (const auto& body : bodies) ordered[0].push_back(body.second);
+            for (const auto& group : ordered) {
+                for (auto i : group) {
+                    TESObjectREFR* ref = nullptr;
+                    refs.Get(&ref, i);
+                    result.Push(&ref);
+                }
             }
         }
         VMValue value;
@@ -590,7 +733,49 @@ static bool applyLabels(VirtualMachine*, UInt32 stack, StaticFunctionTag*, UInt3
     });
     return true;
 }
+static bool prepareInventory(VirtualMachine*, UInt32 stack, StaticFunctionTag*, UInt32 id) {
+    QueueTask([stack, id] {
+        if (!*g_gameVM || !(*g_gameVM)->m_virtualMachine) return;
+        auto vm = (*g_gameVM)->m_virtualMachine;
+        if (!vm->HasStack(stack)) return;
+        VMValue value;
+        value.SetInt(PrepareContainerInventory(id));
+        vm->ResumeStack(stack, &value);
+    });
+    return true;
+}
+static bool storeExcept(VirtualMachine*, UInt32, StaticFunctionTag*, UInt32, UInt32, bool, UInt32);
+static bool storeMaterials(VirtualMachine* vm, UInt32 stack, StaticFunctionTag* tag, UInt32 body, UInt32 bin, bool theft) {
+    return storeExcept(vm, stack, tag, body, bin, theft, 0);
+}
+static bool storeExcept(VirtualMachine*, UInt32 stack, StaticFunctionTag*, UInt32 body, UInt32 bin, bool theft, UInt32 reserved) {
+    QueueTask([stack, body, bin, theft, reserved] {
+        if (!*g_gameVM || !(*g_gameVM)->m_virtualMachine) return;
+        auto vm = (*g_gameVM)->m_virtualMachine;
+        if (!vm->HasStack(stack)) return;
+        Indexes result;
+        for (SInt32 n : StoreMaterials(body, bin, theft, reserved)) result.Push(&n);
+        VMValue value;
+        PackValue(&value, &result, vm);
+        vm->ResumeStack(stack, &value);
+    });
+    return true;
+}
+static bool tagged(VirtualMachine*,UInt32 stack,StaticFunctionTag*,Refs refs,UInt32 id) {
+    Submit(new SelectRefs{stack,refs,0,id});
+    return true;
+}
+static bool protectedLoot(StaticFunctionTag*, TESForm* form) {
+    return ProtectedLoot(form);
+}
+
 bool BindFunctions(VirtualMachine* vm) {
+    vm->RegisterFunction(new NativeFunction1<StaticFunctionTag,bool,TESForm*>("ProtectedLoot","ALE_Batch",protectedLoot,vm));
+    vm->RegisterFunction(new LatentNativeFunction2<StaticFunctionTag,Refs,Refs,UInt32>("Tagged","ALE_Batch",tagged,vm));
+    vm->RegisterFunction(new LatentNativeFunction7<StaticFunctionTag,Refs,Cells,UInt32,float,float,float,float,UInt32>("NearbyTagged","ALE_Batch",nearbyTagged,vm));
+    vm->RegisterFunction(new LatentNativeFunction3<StaticFunctionTag,Indexes,UInt32,UInt32,bool>("StoreMaterials","ALE_Batch",storeMaterials,vm));
+    vm->RegisterFunction(new LatentNativeFunction4<StaticFunctionTag,Indexes,UInt32,UInt32,bool,UInt32>("StoreExcept","ALE_Batch",storeExcept,vm));
+    vm->RegisterFunction(new LatentNativeFunction1<StaticFunctionTag,SInt32,UInt32>("PrepareInventory","ALE_Batch",prepareInventory,vm));
     vm->RegisterFunction(new LatentNativeFunction1<StaticFunctionTag,bool,UInt32>("ApplyLabels","ALE_Batch",applyLabels,vm));
     vm->RegisterFunction(new LatentNativeFunction4<StaticFunctionTag,Refs,Cells,UInt32,UInt32,float>("DoorScan","ALE_Batch",doorScan,vm));
     vm->RegisterFunction(new LatentNativeFunction3<StaticFunctionTag,Refs,Cells,UInt32,UInt32>("GuideScan","ALE_Batch",guideScan,vm));

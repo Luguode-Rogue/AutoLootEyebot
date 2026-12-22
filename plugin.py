@@ -111,7 +111,20 @@ def build(esm, out):
                     ["Открыть хранилище", "Собрать предметы поблизости", "Собрать тела поблизости", "Другие действия", "Закрыть"])
     options += message(0x1000810, "ALE_Options_RU", "Глазобот · Другие действия",
                        ["Исключить выбранный контейнер", "Разрешить сбор из выбранного контейнера", "Назад"])
-    header = record(b"TES4", 0, sub(b"HEDR", struct.pack("<fII", 1.0, 29, 0x814)) +
+    # Button indexes are shared with ALE_Logistics.QueueManual and the native source filter.
+    confirm = message(0x1000814, "ALE_CollectHome_CN",
+                      "这是你的聚落。本次收集哪些物资？禁收标记和偷窃设置仍然有效。",
+                      ["全部收集（含聚落物资）", "只收本聚落物资（不搜尸体）", "只搜尸体", "只搜容器", "只收地面物品", "只采植物",
+                       "常规收集（跳过聚落物资）", "取消本次操作"])
+    confirm += message(0x1000815, "ALE_CollectHome_EN",
+                       "You own this settlement. What should the Eyebot collect? Container exclusions and theft settings still apply.",
+                       ["Everything including settlement supplies", "This settlement's supplies only (no bodies)", "Bodies only",
+                        "Containers only", "Loose items only", "Plants only", "Regular loot (skip settlement supplies)", "Cancel"])
+    confirm += message(0x1000816, "ALE_CollectHome_RU",
+                       "Это ваше поселение. Что собрать? Запреты для контейнеров и настройки кражи сохраняются.",
+                       ["Всё, включая запасы поселения", "Только запасы поселения (без тел)", "Только с тел",
+                        "Только из контейнеров", "Только предметы на земле", "Только растения", "Сбор без запасов поселения", "Отмена"])
+    header = record(b"TES4", 0, sub(b"HEDR", struct.pack("<fII", 1.0, 32, 0x817)) +
                     sub(b"CNAM", "AutoLootEyebot") + sub(b"MAST", "Fallout4.esm") + sub(b"DATA", bytes(8)))
     plugin = (header + group(b"MGEF", 0, remote_effect()) + group(b"CONT", 0, warehouse(esm)) +
               group(b"ALCH", 0, remote_item() +
@@ -120,7 +133,7 @@ def build(esm, out):
                     remote_item(0x1000813, "ALE_DescRU", "Используйте пульт и закройте Пип-бой, чтобы открыть меню глазобота. Пульт многоразовый.")) + cells + group(b"QUST", 0, quest + door_quest()) +
               group(b"EFSH", 0, guide_shader(esm, "DetectLifePATargetFXS", "ALE_LockFX", 0x100080B) +
                     guide_shader(esm, "DetectLifeFXS", "ALE_DoorFX", 0x100080C)) +
-              group(b"MESG", 0, menu+options))
+              group(b"MESG", 0, menu+options+confirm))
     (out/"AutoLootEyebot.esp").write_bytes(plugin)
     (out/"Seq").mkdir(exist_ok=True)
     (out/"Seq/AutoLootEyebot.seq").write_bytes(u32(0x1000805))

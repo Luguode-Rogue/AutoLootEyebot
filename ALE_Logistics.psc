@@ -1,5 +1,45 @@
 Scriptname ALE_Logistics extends Quest
 
+CustomEvent Gathered
+CustomEvent Collection
+FormList extraTag
+Form reservedItem
+int collectionSerial
+Var[] extraTypes
+
+Function ConfigureCollection(FormList tag, Form marker)
+    extraTag = tag
+    reservedItem = marker
+    extraTypes = new Var[0]
+    extraTypes.Add(System:Form.GetTypeByTypeString("ACTI"))
+    extraTypes.Add(System:Form.GetTypeByTypeString("FURN"))
+    extraTypes.Add(System:Form.GetTypeByTypeString("STAT"))
+    extraTypes.Add(System:Form.GetTypeByTypeString("MSTT"))
+EndFunction
+
+Function PublishBatch(ObjectReference[] refs, int serial, int mode, WorkshopScript home, bool permit)
+    if !refs || !refs.Length
+        return
+    endif
+    Var[] data = new Var[4]
+    data[0] = serial
+    data[1] = mode
+    data[2] = home
+    data[3] = permit
+    if mode != -1 && extraTag
+        refs = ALE_Batch.Tagged(refs, extraTag.GetFormID())
+        if !refs || !refs.Length
+            return
+        endif
+    endif
+    data = System:Array.AddRange(data, refs as Var[])
+    if mode == -1
+        SendCustomEvent("Gathered", data)
+    else
+        SendCustomEvent("Collection", data)
+    endif
+EndFunction
+
 Actor player
 ObjectReference bin
 Message mainMenu
@@ -7,8 +47,15 @@ Message options
 WorkshopParentScript settlements
 ObjectReference[] allowed
 ObjectReference[] denied
+int nativeStored
+int inspectedForms
 ObjectReference[] vendors
+; Only the base-form membership test is shared. All reference checks run per box.
+Form[] ordinaryTemplates
+Form[] vendorTemplates
 Var[] types
+Var[] eggTypes
+Form eggBase
 bool menuActive
 bool remoteIssued
 bool ready
@@ -60,6 +107,37 @@ int generation
 
 int uiLanguage
 
+Struct LootRequest
+    ; Each request owns count consecutive entries in its queue's flat array.
+    int count
+    WorkshopScript home
+    bool includeHome
+    bool theft
+    ; 0 all, 1 home supplies, 2 bodies, 3 containers, 4 loose, 5 plants, 6 regular.
+    int scope
+EndStruct
+
+; Keep authorization with its references, including across saves and reloads.
+LootRequest[] requests
+LootRequest[] delayedRequests
+ObjectReference[] queuedSources
+ObjectReference[] activeSources
+ObjectReference[] delayedSources
+LootRequest activeRequest
+WorkshopScript cachedWorkshop
+bool switchManual
+bool editingQueue
+bool autoHomes
+bool batchTheft
+int protectedHomes
+int protectedCrime
+bool haveManualReport
+int manualItems
+int manualHomes
+int manualFailures
+int manualSkipped
+int manualHeld
+
 string Function TextFor(string cn, string en, string ru)
     if uiLanguage == 1
         return en
@@ -70,7 +148,7 @@ string Function TextFor(string cn, string en, string ru)
 EndFunction
 
 string Function ReportText(string cn, string en, string ru)
-    ; Pre-1.5.6 saves have only the original report.
+    ; Pre-1.5.7 saves have only the original report.
     if en == "" && ru == ""
         return cn
     endif
@@ -112,8 +190,8 @@ bool Function ApplyLanguage(int choice)
     endif
     Message selectedMenu = Game.GetFormFromFile(menuID, "AutoLootEyebot.esp") as Message
     Message selectedOptions = Game.GetFormFromFile(menuID + 1, "AutoLootEyebot.esp") as Message
-    if !selectedMenu || !selectedOptions || F4SE.GetPluginVersion("ALE_Batch") < 12 || !ALE_Batch.ApplyLabels(choice)
-        Stage("ERROR missing language forms or ALE_Batch v12, language=" + choice)
+    if !selectedMenu || !selectedOptions || F4SE.GetPluginVersion("ALE_Batch") < 14 || !ALE_Batch.ApplyLabels(choice)
+        Stage("ERROR missing language forms or ALE_Batch v14, language=" + choice)
         Debug.Notification(TextFor("无法应用语言，请检查眼球机 ESP 和 DLL", "Cannot apply language. Check Eyebot ESP and DLL.", "Не удалось применить язык. Проверьте ESP и DLL глазобота."))
         return false
     endif
@@ -146,6 +224,16 @@ Function BeginSession()
     ready = false
     menuActive = false
     generation += 1
+    editingQueue = false
+    if requests == None
+        requests = new LootRequest[0]
+        queuedSources = new ObjectReference[0]
+        activeSources = new ObjectReference[0]
+    endif
+    if delayedRequests == None
+        delayedRequests = new LootRequest[0]
+        delayedSources = new ObjectReference[0]
+    endif
     CancelTimer(101)
     CancelTimer(102)
     CancelTimer(103)
@@ -242,10 +330,10 @@ Event OnTimer(int timerID)
         StartTimer(1.0, 101)
         return
     endif
-    Stage("=== ALE 1.5.6 load lootRadius=2048 ===")
-    if F4SE.GetPluginVersion("ALE_Batch") < 12
-        Stage("ERROR ALE_Batch.dll unavailable")
-        Debug.MessageBox(TextFor("眼球机批处理插件 ALE_Batch.dll 未加载，收集未启动。需要 F4SE 和 Fallout 4 1.10.163。", "ALE_Batch.dll v12 required. Collection stopped. Check F4SE and Fallout 4 1.10.163.", "Для сбора нужна ALE_Batch.dll v12. Проверьте F4SE и Fallout 4 1.10.163."))
+    Stage("=== ALE 1.5.18 load lootRadius=2048 ===")
+    if F4SE.GetPluginVersion("ALE_Batch") < 20
+        Stage("ERROR loot protection requires ALE_Batch.dll v20")
+        Debug.MessageBox(TextFor("隐藏物品保护需要 ALE_Batch.dll v20，收集未启动。", "Loot protection requires ALE_Batch.dll v20. Collection stopped.", "Для защиты предметов нужна ALE_Batch.dll v20. Сбор остановлен."))
         return
     endif
     ApplyLanguage(MCM.GetModSettingInt("AutoLootEyebot", "iLanguage:Main"))
@@ -253,6 +341,9 @@ Event OnTimer(int timerID)
         Debug.MessageBox(TextFor("缺少眼球机仓库、菜单或 WorkshopParent", "Missing storage, menus or WorkshopParent.", "Не найдено хранилище, меню или WorkshopParent."))
         return
     endif
+    eggBase = Game.GetForm(0x001715CD)
+    eggTypes = new Var[1]
+    eggTypes[0] = System:Form.GetTypeByTypeString("ACTI")
     types = new Var[0]
     string[] names = new string[0]
     names.Add("NPC_")
@@ -318,7 +409,23 @@ EndFunction
 
 ObjectReference[] Function Capture(Cell area)
     if area
-        return System:Cell.FindAllRefs(area, types)
+        ObjectReference[] found = System:Cell.FindAllRefs(area, types)
+        Var[] sceneryTypes = eggTypes
+        if extraTag && extraTypes && extraTypes.Length
+            sceneryTypes = extraTypes
+        endif
+        ObjectReference[] scenery = System:Cell.FindAllRefs(area, sceneryTypes)
+        ObjectReference[] eggs = ALE_Batch.SelectRefs(scenery, 5)
+        if eggs && eggs.Length
+            found = MergeRefs(found, eggs)
+        endif
+        if extraTag && extraTypes && extraTypes.Length
+            ObjectReference[] extra = ALE_Batch.Tagged(scenery, extraTag.GetFormID())
+            if extra && extra.Length
+                found = MergeRefs(found, extra)
+            endif
+        endif
+        return found
     endif
     return new ObjectReference[0]
 EndFunction
@@ -385,7 +492,11 @@ EndFunction
 ObjectReference[] Function Coverage(Reach zone, ObjectReference[] localRefs)
     ObjectReference[] allRefs = System:Array.Distinct(localRefs as Var[]) as ObjectReference[]
     if zone.outdoors
-        ObjectReference[] extra = ALE_Batch.Nearby(GardenOfEden3.GetGridCells(), zone.area.GetFormID(), zone.x, zone.y, zone.sx, zone.sy)
+        int tagID = 0
+        if extraTag
+            tagID = extraTag.GetFormID()
+        endif
+        ObjectReference[] extra = ALE_Batch.NearbyTagged(GardenOfEden3.GetGridCells(), zone.area.GetFormID(), zone.x, zone.y, zone.sx, zone.sy, tagID)
         if extra && extra.Length > 0
             allRefs = MergeRefs(localRefs, extra)
         endif
@@ -507,6 +618,7 @@ Function CheckPlayerCell(int epoch)
         ObjectReference[] retained = MergeRefs(MergeRefs(active, pending), MergeRefs(deferred, working))
         retained = MergeRefs(retained, MergeRefs(published, pausedAuto))
         retained = MergeRefs(retained, MergeRefs(manualQueue, retryManual))
+        retained = MergeRefs(retained, queuedSources)
         trappedOnEntry = System:Array.Intersect(trappedOnEntry as Var[], retained as Var[]) as ObjectReference[]
     endif
     if refresh
@@ -525,7 +637,8 @@ Function RetryDeferred()
             int requested = manualDeferred.Find(waiting)
             if waiting && !waiting.IsDeleted()
                 Cell source = waiting.GetParentCell()
-                if source && source.IsLoaded() && (!(waiting.GetBaseObject() as Flora) || waiting.Is3DLoaded())
+                Form waitingBase = waiting.GetBaseObject()
+                if source && source.IsLoaded() && waitingBase && (!(waitingBase as Flora) || waiting.Is3DLoaded())
                     if requested >= 0
                         manualDeferred.Remove(requested)
                         retryManual = IncludeRef(retryManual, waiting)
@@ -559,35 +672,246 @@ ObjectReference[] Function RememberTraps(ObjectReference[] refs)
     return result
 EndFunction
 
+Function Enqueue(LootRequest request, ObjectReference[] refs)
+    request.count = refs.Length
+    if requests.Length
+        queuedSources = System:Array.AddRange(queuedSources as Var[], refs as Var[]) as ObjectReference[]
+    else
+        queuedSources = refs
+    endif
+    requests.Add(request)
+EndFunction
+
+bool Function SameRules(LootRequest a, LootRequest b)
+    return a && b && a.home == b.home && a.includeHome == b.includeHome && a.theft == b.theft && a.scope == b.scope
+EndFunction
+
 Function RequestCollection()
+    if !ready || menuActive
+        return
+    endif
+    menuActive = true
+    QueueManual(generation)
+    menuActive = false
+EndFunction
+
+Function QueueManual(int epoch)
     Reach zone = PlayerReach()
     if !zone
         Debug.Notification(TextFor("区域未加载，无法收集", "Area not loaded. Cannot collect loot.", "Локация не загружена. Сбор невозможен."))
         return
     endif
-    Debug.Notification(TextFor("正在收集当前区域和附近物资", "Collecting loot in this area and nearby", "Сбор предметов здесь и поблизости"))
+    LootRequest request = new LootRequest
+    request.home = OwnedWorkshop(player.GetCurrentLocation())
+    if request.home
+        Message prompt = Game.GetFormFromFile(0x814 + uiLanguage, "AutoLootEyebot.esp") as Message
+        int choice = -1
+        if prompt
+            choice = prompt.Show()
+        endif
+        if choice == 7
+            Stage("manual cancelled at settlement prompt")
+            return
+        elseif choice < 0 || choice > 6
+            Stage("ERROR settlement menu unavailable menu=" + prompt + " choice=" + choice)
+            Debug.Notification(TextFor("聚落菜单打开失败，本次未收集，请检查眼球机 ESP", "Settlement menu failed. Collection cancelled. Check the Eyebot ESP.", "Ошибка меню поселения. Сбор отменён. Проверьте ESP глазобота."))
+            return
+        endif
+        request.scope = choice
+        request.includeHome = choice != 6 && choice != 2
+    endif
+    request.theft = MCM.GetModSettingBool("AutoLootEyebot", "bSteal:Loot")
     ObjectReference[] inside = Capture(zone.area)
     ObjectReference[] refs = Coverage(zone, inside)
-    Stage("manual cell=" + zone.area + " cellRefs=" + inside.Length + " combined=" + refs.Length)
-    manualQueue = MergeRefs(manualQueue, refs)
-    manualRequested = true
+    ; menuActive keeps the worker out while we publish both arrays. Allow
+    ; a dequeue already in flight to finish its short array update first.
+    while editingQueue && epoch == generation
+        Utility.Wait(0.05)
+    endwhile
+    if epoch != generation || player.GetParentCell() != zone.area
+        Debug.Notification(TextFor("区域已切换，已取消本次收集", "Area changed. Collection cancelled.", "Локация изменилась. Сбор отменён."))
+        return
+    endif
+    int found = refs.Length
+    if found == 0
+        Debug.Notification(TextFor("附近没有收集目标", "No loot sources nearby", "Поблизости нет источников добычи"))
+        return
+    endif
+    ; A repeat with the same scope has no work to do for the current snapshot.
+    ; A different scope replaces only overlapping manual work, never departures.
+    if !switchManual && SameRules(activeRequest, request)
+        refs = System:Array.Except(refs as Var[], activeSources as Var[]) as ObjectReference[]
+    endif
+    if refs.Length
+        PrioritizeRequest(request, refs)
+    else
+        Debug.Notification(TextFor("正在收集 ", "Collecting ", "Сбор ") + workIndex + "/" + working.Length + TextFor("，已入库 ", ", stored ", ", собрано ") + batchItems)
+    endif
+    Stage("manual cell=" + zone.area + " cellRefs=" + inside.Length + " combined=" + found + " queued=" + refs.Length + " home=" + request.home + " scope=" + request.scope + " includeHome=" + request.includeHome + " theft=" + request.theft)
+EndFunction
+
+; menuActive owns publication. Preserve pending work outside the new area
+; under the original permissions, even when requests span multiple cells.
+Function PrioritizeRequest(LootRequest request, ObjectReference[] refs)
+    LootRequest[] older = requests
+    ObjectReference[] previous = queuedSources
+    requests = new LootRequest[0]
+    Enqueue(request, refs)
+    int n = 0
+    int offset = 0
+    while n < older.Length
+        LootRequest prior = older[n]
+        Var[] earlier = System:Array.Take(System:Array.Skip(previous as Var[], offset), prior.count)
+        offset += prior.count
+        ObjectReference[] rest = System:Array.Except(earlier, refs as Var[]) as ObjectReference[]
+        if rest.Length
+            Enqueue(prior, rest)
+        endif
+        n += 1
+    endwhile
+    if manualRequested
+        manualQueue = System:Array.Except(manualQueue as Var[], refs as Var[]) as ObjectReference[]
+        manualRequested = manualQueue.Length > 0
+    endif
+    if workingManual && working.Length
+        switchManual = true
+    endif
+    Debug.Notification(TextFor("已接收收集指令", "Collection requested", "Запрос на сбор принят"))
+EndFunction
+
+; A resumed pre-1.5.7 manual batch has no activeRequest but still yields.
+; Finish the current source atomically before switching scopes.
+Function YieldManual(ObjectReference[] targets, int nextIndex, int delivered)
+    ObjectReference[] tail = System:Array.Skip(targets as Var[], nextIndex) as ObjectReference[]
+    ObjectReference[] rest = System:Array.Except(tail as Var[], queuedSources as Var[]) as ObjectReference[]
+    if rest.Length
+        LootRequest prior = activeRequest
+        if !prior
+            prior = new LootRequest
+        endif
+        Enqueue(prior, rest)
+    endif
+    Stage("manual yield transferred=" + delivered + " replaced=" + (tail.Length - rest.Length) + " retained=" + rest.Length)
+    working = new ObjectReference[0]
+    workIndex = 0
+    activeRequest = None
+    activeSources = new ObjectReference[0]
+    batchTheft = false
+    switchManual = false
+EndFunction
+
+; Only the worker writes delayedRequests. The old deferred arrays remain the
+; source of truth for readiness, cleanup and retries from pre-1.5.7 saves.
+Function RememberApproval(ObjectReference target)
+    int last = delayedRequests.Length - 1
+    LootRequest lastRequest
+    if last >= 0
+        lastRequest = delayedRequests[last]
+    endif
+    if !SameRules(lastRequest, activeRequest)
+        lastRequest = new LootRequest
+        lastRequest.home = activeRequest.home
+        lastRequest.includeHome = activeRequest.includeHome
+        lastRequest.theft = activeRequest.theft
+        lastRequest.scope = activeRequest.scope
+        delayedRequests.Add(lastRequest)
+    endif
+    delayedSources = System:Array.Add(delayedSources as Var[], target) as ObjectReference[]
+    lastRequest.count += 1
+EndFunction
+
+Function RestoreApprovals()
+    int n = delayedRequests.Length
+    int offset = delayedSources.Length
+    while n > 0
+        n -= 1
+        LootRequest waiting = delayedRequests[n]
+        offset -= waiting.count
+        Var[] waitingRefs = System:Array.Take(System:Array.Skip(delayedSources as Var[], offset), waiting.count)
+        Var[] available = System:Array.Intersect(waitingRefs, retryManual as Var[])
+        if available.Length
+            LootRequest resumed = new LootRequest
+            resumed.home = waiting.home
+            resumed.includeHome = waiting.includeHome
+            resumed.theft = waiting.theft
+            resumed.scope = waiting.scope
+            Enqueue(resumed, available as ObjectReference[])
+            retryManual = System:Array.Except(retryManual as Var[], available) as ObjectReference[]
+        endif
+        Var[] remaining = System:Array.Intersect(waitingRefs, manualDeferred as Var[])
+        if remaining.Length != waiting.count
+            Var[] rest = System:Array.RemoveRange(delayedSources as Var[], offset, waiting.count)
+            if remaining.Length
+                rest = System:Array.InsertRange(rest, offset, remaining)
+                waiting.count = remaining.Length
+            else
+                delayedRequests.Remove(n)
+            endif
+            delayedSources = rest as ObjectReference[]
+        endif
+    endwhile
 EndFunction
 
 Function DrainCollection(int epoch)
-    if retryDue && deferred.Length && !working.Length && !manualRequested && !pausedAuto.Length && !retryManual.Length
+    if menuActive
+        return
+    endif
+    if retryDue && deferred.Length && !working.Length && !manualRequested && !requests.Length && !pausedAuto.Length && !retryManual.Length
         RetryDeferred()
         if epoch != generation || batchActive
             return
         endif
     endif
-    if !manualRequested && !retryManual.Length && !pausedAuto.Length && !published.Length && !working.Length
+    if !requests.Length && !manualRequested && !retryManual.Length && !pausedAuto.Length && !published.Length && !working.Length
+        return
+    endif
+    editingQueue = true
+    if menuActive
+        editingQueue = false
         return
     endif
     transferring = true
+    if switchManual && workingManual && working.Length && requests.Length
+        YieldManual(working, workIndex, batchItems)
+    endif
+    switchManual = false
+    if !working.Length
+        ; Discard stale permissions before RestoreApprovals can re-enqueue them.
+        ; Keep deferred automatic work and manual work in other areas intact.
+        if requests.Length && (manualDeferred.Length || retryManual.Length)
+            Var[] incoming = queuedSources as Var[]
+            if manualDeferred.Length
+                Var[] replaced = System:Array.Intersect(manualDeferred as Var[], incoming)
+                if replaced.Length
+                    manualDeferred = System:Array.Except(manualDeferred as Var[], replaced) as ObjectReference[]
+                    deferred = System:Array.Except(deferred as Var[], replaced) as ObjectReference[]
+                endif
+            endif
+            if retryManual.Length
+                retryManual = System:Array.Except(retryManual as Var[], incoming) as ObjectReference[]
+            endif
+        endif
+        if delayedRequests.Length
+            RestoreApprovals()
+        endif
+    endif
     bool manual = false
     if working.Length
         manual = workingManual
+    elseif requests.Length
+        manual = true
+        activeRequest = requests[0]
+        if requests.Length == 1
+            activeSources = queuedSources
+            queuedSources = new ObjectReference[0]
+        else
+            activeSources = System:Array.Take(queuedSources as Var[], activeRequest.count) as ObjectReference[]
+            queuedSources = System:Array.Skip(queuedSources as Var[], activeRequest.count) as ObjectReference[]
+        endif
+        working = activeSources
+        requests.Remove(0)
     elseif manualRequested
+        ; A queued request from 1.5.6 has no settlement or theft permission.
         manual = true
         manualRequested = false
         working = manualQueue
@@ -607,58 +931,148 @@ Function DrainCollection(int epoch)
         working = published
         published = new ObjectReference[0]
     endif
-    ObjectReference[] targets = working
     workingManual = manual
+    editingQueue = false
+    ordinaryTemplates = new Form[0]
+    vendorTemplates = new Form[0]
     cachedPlace = None
-    int i = workIndex
+    cachedWorkshop = None
+    protectedHomes = 0
+    protectedCrime = 0
+    autoHomes = !manual && MCM.GetModSettingBool("AutoLootEyebot", "bSettlements:Loot")
+    batchTheft = MCM.GetModSettingBool("AutoLootEyebot", "bSteal:Loot")
+    if manual
+        ; An old save or a request made before enabling theft never grants it.
+        batchTheft = batchTheft && activeRequest && activeRequest.theft
+    endif
+    int mode = 3
+    if manual && activeRequest
+        mode = 10 + activeRequest.scope * 2
+    endif
+    if batchTheft
+        mode += 1
+    endif
     int total = 0
     int held = 0
-    int skipped = 0
     int empty = 0
     int failures = 0
     int requeued = 0
-    int startedAt = i
+    string phase = ""
+    float phaseStart = 0.0
+    int phaseFirst = 0
+    nativeStored = 0
+    inspectedForms = 0
+    int startedAt = workIndex
     batchItems = 0
     float began = Utility.GetCurrentRealTime()
-    ObjectReference[] excluded = ALE_Batch.SelectRefs(targets, 0)
-    Stage("collect begin manual=" + manual + " targets=" + targets.Length + " prefiltered=" + excluded.Length + " start=" + startedAt)
+    ObjectReference[] remaining = working
+    int originalCount = remaining.Length
+    if startedAt > 0
+        remaining = System:Array.Skip(remaining as Var[], startedAt) as ObjectReference[]
+    endif
+    ; A saved workIndex addresses working. Slice the unprocessed tail before
+    ; compacting, then keep the compact array and its own progress together.
+    collectionSerial += 1
+    if extraTag && activeRequest && manual
+        PublishBatch(remaining, collectionSerial, mode, activeRequest.home, activeRequest.includeHome)
+    elseif extraTag && !manual
+        PublishBatch(remaining, collectionSerial, mode, None, autoHomes)
+    endif
+    Stage("prefilter begin batch=" + collectionSerial + " manual=" + manual + " mode=" + mode + " input=" + remaining.Length)
+    ObjectReference[] targets = ALE_Batch.SelectRefs(remaining, mode)
+    if epoch != generation
+        transferring = false
+        return
+    endif
+    ; F4SE returns a typed null array when all sources were excluded.
+    if targets == None
+        targets = new ObjectReference[0]
+    endif
+    int filtered = remaining.Length - targets.Length
+    int skipped = filtered
+    working = targets
+    workIndex = 0
+    int i = 0
+    Stage("collect begin manual=" + manual + " targets=" + originalCount + " prefiltered=" + filtered + " start=" + startedAt + " mode=" + mode + " candidates=" + targets.Length + " autoHomes=" + autoHomes + " theft=" + batchTheft + " filterSeconds=" + (Utility.GetCurrentRealTime() - began))
     while i < targets.Length
         if epoch != generation
             transferring = false
             return
         endif
+        if manual && switchManual && !menuActive && requests.Length
+            editingQueue = true
+            if !menuActive
+                YieldManual(targets, i, total)
+                editingQueue = false
+                transferring = false
+                return
+            endif
+            editingQueue = false
+        endif
         ObjectReference target = targets[i]
-        if !manual && (manualRequested || batchActive)
+        if !manual && (manualRequested || requests.Length || batchActive)
             ObjectReference[] tail = System:Array.Skip(targets as Var[], i) as ObjectReference[]
             pausedAuto = MergeRefs(tail, pausedAuto)
             requeued = tail.Length
             i = targets.Length
         else
-            if !target || excluded.Find(target) >= 0 || target == bin || target == player || target.IsDeleted() || target.IsDisabled() || target.GetContainer()
+            if !target || target == bin || target == player || target.IsDeleted() || target.IsDisabled() || target.GetContainer()
                 skipped += 1
             elseif !player.GetParentCell() || !target.GetParentCell()
                 DeferSource(target, manual)
                 held += 1
             elseif trappedOnEntry.Find(target) >= 0
+                Stage("collect skip batch=" + collectionSerial + " source=" + target + " base=" + target.GetBaseObject() + " reason=entry-trap")
                 skipped += 1
             else
                 sourceFailed = false
                 sourceEmpty = false
                 Form sourceBase = target.GetBaseObject()
-                int deliveredCount = Collect(target, sourceBase)
+                int deliveredCount = 0
+                if sourceBase
+                    if manual
+                        string kind = "loose"
+                        if target as Actor
+                            kind = "bodies"
+                        elseif sourceBase as Container
+                            kind = "containers"
+                        elseif (sourceBase as Flora) || sourceBase == eggBase
+                            kind = "plants"
+                        endif
+                        if phase != kind
+                            float stamp = Utility.GetCurrentRealTime()
+                            if phase != ""
+                                Stage("collect phase=" + phase + " sources=" + (i - phaseFirst) + " seconds=" + (stamp - phaseStart) + " nativeStored=" + nativeStored + " inspectedForms=" + inspectedForms)
+                            endif
+                            phase = kind
+                            phaseStart = stamp
+                            phaseFirst = i
+                            nativeStored = 0
+                            inspectedForms = 0
+                        endif
+                    endif
+                    deliveredCount = Collect(target, sourceBase)
+                else
+                    Stage("missing base form source=" + target)
+                    sourceFailed = true
+                endif
                 total += deliveredCount
                 batchItems = total
                 if deliveredCount > 0
+                    if manual && total == deliveredCount
+                        Debug.Notification(TextFor("眼球机开始入库，可在收集记录中查看进度", "Eyebot is storing loot. See the collection report for progress.", "Глазобот начал сбор. Прогресс доступен в отчёте."))
+                    endif
                     Stage("deposit manual=" + manual + " source=" + target + " base=" + sourceBase + " count=" + deliveredCount)
                 endif
                 if sourceFailed
                     failures += 1
                     Stage("collect failed source=" + target)
-                    if !target.GetParentCell() || !target.GetParentCell().IsLoaded() || ((target.GetBaseObject() as Flora) && !target.Is3DLoaded() && !GardenOfEden2.IsHarvested(target))
+                    if !sourceBase || !target.GetParentCell() || !target.GetParentCell().IsLoaded() || ((sourceBase as Flora) && !target.Is3DLoaded() && !GardenOfEden2.IsHarvested(target))
                         DeferSource(target, manual)
                         held += 1
                     endif
                 elseif sourceEmpty
+                    Stage("collect empty batch=" + collectionSerial + " source=" + target + " base=" + sourceBase)
                     empty += 1
                 elseif deliveredCount == 0
                     skipped += 1
@@ -668,17 +1082,40 @@ Function DrainCollection(int epoch)
         endif
         workIndex = i
     endwhile
+    if phase != ""
+        Stage("collect phase=" + phase + " sources=" + (i - phaseFirst) + " seconds=" + (Utility.GetCurrentRealTime() - phaseStart) + " nativeStored=" + nativeStored + " inspectedForms=" + inspectedForms)
+    endif
     workIndex = 0
     working = new ObjectReference[0]
+    activeRequest = None
+    autoHomes = false
+    batchTheft = false
+    activeSources = new ObjectReference[0]
     transferring = false
-    Stage("collect complete manual=" + manual + " transferred=" + total + " skipped=" + skipped + " empty=" + empty + " processed=" + (i - startedAt - requeued) + " requeued=" + requeued + " deferred=" + held + " failed=" + failures + " seconds=" + (Utility.GetCurrentRealTime() - began))
+    Stage("collect complete manual=" + manual + " transferred=" + total + " skipped=" + skipped + " empty=" + empty + " processed=" + (filtered + i - requeued) + " requeued=" + requeued + " deferred=" + held + " failed=" + failures + " settlementProtected=" + protectedHomes + " crimeRecheck=" + protectedCrime + " seconds=" + (Utility.GetCurrentRealTime() - began))
     if !manual
         lastAuto = "上次自动收集：入库 " + total + " 件，跳过 " + skipped + "，空 " + empty + "，重新排队 " + requeued + "，失败 " + failures
         lastAutoEN = "Last auto-collection. Stored " + total + ", skipped " + skipped + ", empty " + empty + ", requeued " + requeued + ", failed " + failures
         lastAutoRU = "Последний автосбор. В хранилище " + total + ", пропущено " + skipped + ", пусто " + empty + ", повторно в очереди " + requeued + ", ошибок " + failures
     endif
     if manual
-        Debug.Notification(TextFor("入库 ", "Stored ", "В хранилище ") + total + TextFor(" 件，跳过 ", ", skipped ", ", пропущено ") + skipped + TextFor("，空 ", ", empty ", ", пусто ") + empty + TextFor("，待处理 ", ", pending ", ", ожидают ") + held + TextFor("，失败 ", ", failed ", ", ошибок ") + failures)
+        haveManualReport = true
+        manualItems = total
+        manualSkipped = skipped
+        manualHomes = protectedHomes
+        manualHeld = held
+        manualFailures = failures
+        string notice = TextFor("入库 ", "Stored ", "В хранилище ") + total
+        if protectedHomes
+            notice += TextFor("，聚落保护 ", ", protected in settlements ", ", защищено в поселениях ") + protectedHomes
+        endif
+        if held
+            notice += TextFor("，待处理 ", ", pending ", ", ожидают ") + held
+        endif
+        if failures
+            notice += TextFor("，失败 ", ", failed ", ", ошибок ") + failures
+        endif
+        Debug.Notification(notice)
     elseif failures > 0
         Debug.Notification(TextFor("眼球机有 ", "Failed sources — ", "Не удалось собрать из источников — ") + failures + TextFor(" 个来源收集失败，请查看日志", ". Check the log.", ". Проверьте журнал."))
     endif
@@ -687,6 +1124,9 @@ EndFunction
 Function DeferSource(ObjectReference target, bool manual)
     if manual && manualDeferred.Find(target) < 0
         manualDeferred = IncludeRef(manualDeferred, target)
+        if activeRequest
+            RememberApproval(target)
+        endif
     endif
     if deferred.Find(target) < 0
         deferred = IncludeRef(deferred, target)
@@ -703,7 +1143,16 @@ Function ShowCollectionReport()
     if bodyText == ""
         bodyText = TextFor("尚无尸体整理记录", "No bodies gathered yet", "Тела ещё не собирались")
     endif
+    if haveManualReport
+        string manualText = TextFor("上次手动收集：入库 ", "Last manual collection. Stored ", "Последний ручной сбор. В хранилище ") + manualItems
+        manualText += TextFor("，跳过 ", ", skipped ", ", пропущено ") + manualSkipped
+        manualText += TextFor("（含聚落保护 ", " (settlement protection ", " (защищено в поселениях ") + manualHomes + TextFor("）", ")", ")")
+        manualText += TextFor("，待处理 ", ", pending ", ", ожидают ") + manualHeld
+        manualText += TextFor("，失败 ", ", failed ", ", ошибок ") + manualFailures
+        autoText = manualText + "\n" + autoText
+    endif
     int remaining = pending.Length + published.Length + pausedAuto.Length + retryManual.Length + working.Length - workIndex + manualQueue.Length
+    remaining += queuedSources.Length
     if transferring
         autoText = TextFor("正在收集 ", "Collecting ", "Сбор ") + workIndex + "/" + working.Length + TextFor("，本轮已入库 ", ", stored this run ", ", собрано за цикл ") + batchItems + TextFor(" 件\n", "\n", "\n") + autoText
     endif
@@ -819,35 +1268,126 @@ Function Mark(ObjectReference target, bool permit)
     endif
 EndFunction
 
-bool Function InSettlement(ObjectReference target)
-    WorkshopScript linked = target.GetLinkedRef(settlements.WorkshopItemKeyword) as WorkshopScript
-    if linked
-        return linked.OwnedByPlayer
-    endif
-    Location place = target.GetCurrentLocation()
+WorkshopScript Function OwnedWorkshop(Location place)
     if !place
-        return false
-    endif
-    if place == cachedPlace
-        return cachedOwned
+        return None
     endif
     Location[] locations = settlements.WorkshopLocations
     WorkshopScript[] workshops = settlements.Workshops
     int index = locations.Find(place)
-    cachedOwned = false
     if index >= 0
-        cachedOwned = workshops[index] && workshops[index].OwnedByPlayer
-    else
-        int n = locations.Length
-        while n > 0 && !cachedOwned
-            n -= 1
-            if locations[n] && locations[n].IsChild(place) && workshops[n]
-                cachedOwned = workshops[n].OwnedByPlayer
-            endif
-        endwhile
+        if workshops[index] && workshops[index].OwnedByPlayer
+            return workshops[index]
+        endif
+        return None
     endif
-    cachedPlace = place
-    return cachedOwned
+    int n = locations.Length
+    while n > 0
+        n -= 1
+        if locations[n] && locations[n].IsChild(place) && workshops[n] && workshops[n].OwnedByPlayer
+            return workshops[n]
+        endif
+    endwhile
+    return None
+EndFunction
+
+WorkshopScript Function SourceWorkshop(ObjectReference target)
+    WorkshopScript linked = target.GetLinkedRef(settlements.WorkshopItemKeyword) as WorkshopScript
+    if linked
+        if linked.OwnedByPlayer
+            return linked
+        endif
+        return None
+    endif
+    Location place = target.GetCurrentLocation()
+    if place != cachedPlace
+        cachedWorkshop = OwnedWorkshop(place)
+        cachedOwned = cachedWorkshop != None
+        cachedPlace = place
+    endif
+    return cachedWorkshop
+EndFunction
+
+bool Function InSettlement(ObjectReference target)
+    return SourceWorkshop(target) != None
+EndFunction
+
+bool Function ProtectHome(ObjectReference target, bool containerSource)
+    if autoHomes
+        return false
+    endif
+    WorkshopScript home = SourceWorkshop(target)
+    if activeRequest && activeRequest.scope == 1
+        return !home || home != activeRequest.home
+    endif
+    if !home
+        return false
+    endif
+    ; A manual answer applies only to the workshop the player confirmed.
+    if activeRequest && home == activeRequest.home
+        return !activeRequest.includeHome
+    endif
+    return !containerSource || allowed.Find(target) < 0
+EndFunction
+
+bool Function CrimeBlocked(ObjectReference target)
+    return !batchTheft && GardenOfEden.IsCrimeToActivate(target)
+EndFunction
+
+bool Function InfrastructureBlocked(ObjectReference target)
+    if denied.Find(target) >= 0 || trappedOnEntry.Find(target) >= 0 || Trapped(target)
+        return true
+    endif
+    Form base = target.GetBaseObject()
+    if !(base as Container)
+        return ALE_Batch.ProtectedLoot(base)
+    endif
+    if vendors == None
+        IndexVendors()
+    endif
+    if !vendors || !vendors.Length
+        return true
+    endif
+    return Infrastructure(target,base) || TradeStock(target, false)
+EndFunction
+
+; Only inspect the template, never initialize or roll a reference's inventory.
+bool Function ServiceTemplate(Container box)
+    if ALE_Batch.ProtectedLoot(box)
+        return true
+    endif
+    string code = System:Strings.ToLower(System:Form.GetEditorID(box))
+    if System:Strings.Contains(code, "resourcecontainer") || System:Strings.Contains(code, "vendor") || System:Strings.Contains(code, "merchant")
+        return true
+    endif
+    return false
+EndFunction
+
+; Contents belong to the individual reference, never cache them on a shared desk.
+bool Function TradeStock(ObjectReference target, bool collecting)
+    if target.GetItemCount() <= 0
+        return false
+    endif
+    Form[] items = InventoryForms(target)
+    if !items.Length
+        Stage("cannot inspect trade stock source=" + target)
+        if collecting
+            sourceFailed = true
+        endif
+        return true
+    endif
+    int i = items.Length
+    while i > 0
+        i -= 1
+        if items[i] as MiscObject
+            string kind = System:Strings.ToLower(System:Form.GetEditorID(items[i]))
+            if System:Strings.Contains(kind, "currency") && (System:Strings.Contains(kind, "vendor") || System:Strings.Contains(kind, "merchant"))
+                Stage("protected trade stock source=" + target + " currency=" + items[i])
+                return true
+            endif
+        endif
+    endwhile
+    return false
 EndFunction
 
 bool Function Infrastructure(ObjectReference target, Form base)
@@ -861,14 +1401,31 @@ bool Function Infrastructure(ObjectReference target, Form base)
     if (target as WorkshopObjectScript) && target.CanProduceForWorkshop()
         return true
     endif
+    ; Test cells can also contain ordinary templates used in the real world.
+    Cell room = target.GetParentCell()
+    if room && room.IsInterior() && System:Strings.StartsWith(System:Strings.ToLower(System:Form.GetEditorID(room)), "qasmoke")
+        return true
+    endif
+    if ordinaryTemplates.Find(base) >= 0
+        return false
+    elseif vendorTemplates.Find(base) >= 0
+        return true
+    endif
+    if ServiceTemplate(base as Container)
+        vendorTemplates = System:Array.Add(vendorTemplates as Var[], base) as Form[]
+        Stage("protected service container source=" + target + " base=" + base)
+        return true
+    endif
     FormList[] stock = settlements.WorkshopVendorContainers
     int n = stock.Length
     while n > 0
         n -= 1
         if stock[n] && stock[n].HasForm(base)
+            vendorTemplates = System:Array.Add(vendorTemplates as Var[], base) as Form[]
             return true
         endif
     endwhile
+    ordinaryTemplates = System:Array.Add(ordinaryTemplates as Var[], base) as Form[]
     return false
 EndFunction
 
@@ -892,6 +1449,12 @@ bool Function Trapped(ObjectReference target)
 EndFunction
 
 bool Function Portable(Form item)
+    if ALE_Batch.ProtectedLoot(item)
+        return false
+    endif
+    if reservedItem && item == reservedItem
+        return false
+    endif
     if item as Potion && item == Game.GetFormFromFile(0x808, "AutoLootEyebot.esp")
         return false
     endif
@@ -908,26 +1471,59 @@ bool Function Portable(Form item)
     return (item as Book) || (item as MiscObject) || (item as Potion) || (item as Key) || (item as Holotape) || (item as ObjectMod) || (item as Ingredient)
 EndFunction
 
+int Function SkipSource(ObjectReference target, Form base, string reason)
+    Stage("collect skip batch=" + collectionSerial + " source=" + target + " base=" + base + " reason=" + reason)
+    return 0
+EndFunction
+
 int Function Collect(ObjectReference target, Form base)
     Actor body = target as Actor
     if body && !body.IsDead()
         return 0
     endif
-    if target.IsActivationBlocked() || GardenOfEden.IsCrimeToActivate(target)
-        return 0
+    ; Reject protected homes before costly trap, vendor and inventory queries.
+    bool box = (base as Container) != None
+    if box
+        if denied.Find(target) >= 0
+            return SkipSource(target, base, "denied")
+        endif
+        if ProtectHome(target, true)
+            protectedHomes += 1
+            return SkipSource(target, base, "settlement")
+        endif
+    elseif !body
+        Actor dropper = None
+        if !(base as Flora) && base != eggBase
+            ObjectReference droppedBy = System:ObjectReference.GetDroppedItemSource(target)
+            if droppedBy == player
+                return 0
+            endif
+            dropper = droppedBy as Actor
+        endif
+        ; Enemy drops stay lootable. A settlement crop follows the same answer as loose items.
+        if ((activeRequest && activeRequest.scope == 1) || !dropper || dropper.IsPlayerTeammate()) && ProtectHome(target, false)
+            protectedHomes += 1
+            return 0
+        endif
+    endif
+    if target.IsActivationBlocked()
+        return SkipSource(target, base, "activation-blocked")
+    endif
+    if CrimeBlocked(target)
+        protectedCrime += 1
+        return SkipSource(target, base, "crime")
     endif
     if body
         return EmptyInventory(body)
     endif
-    if base as Container
-        if target.IsQuestItem()
-            return 0
-        endif
-        if denied.Find(target) >= 0 || target.IsLocked() || Trapped(target)
-            return 0
-        endif
-        if InSettlement(target) && allowed.Find(target) < 0
-            return 0
+    if target.IsQuestItem()
+        return SkipSource(target, base, "quest")
+    endif
+    if box
+        if target.IsLocked()
+            return SkipSource(target, base, "locked")
+        elseif Trapped(target)
+            return SkipSource(target, base, "trap")
         endif
         if vendors == None
             IndexVendors()
@@ -936,23 +1532,24 @@ int Function Collect(ObjectReference target, Form base)
             sourceFailed = true
             return 0
         endif
-        if Infrastructure(target, base) || target.IsLocked() || GardenOfEden.IsCrimeToActivate(target)
-            return 0
+        if Infrastructure(target, base)
+            return SkipSource(target, base, "infrastructure")
+        elseif target.IsLocked()
+            return SkipSource(target, base, "locked-recheck")
+        elseif CrimeBlocked(target)
+            return SkipSource(target, base, "crime-recheck")
+        elseif TradeStock(target, true)
+            if sourceFailed
+                return 0
+            endif
+            return SkipSource(target, base, "trade-stock")
         endif
         return EmptyInventory(target)
     endif
-    if target.IsQuestItem()
-        return 0
-    endif
-    if base as Flora
-        return Harvest(target, base as Flora)
+    if (base as Flora) || base == eggBase
+        return HarvestSource(target, base)
     endif
     if !Portable(base)
-        return 0
-    endif
-    ObjectReference droppedBy = System:ObjectReference.GetDroppedItemSource(target)
-    Actor dropper = droppedBy as Actor
-    if droppedBy == player || (InSettlement(target) && (!dropper || dropper.IsPlayerTeammate()))
         return 0
     endif
     int before = bin.GetItemCount(base)
@@ -977,16 +1574,22 @@ bool Function ProtectedInstance(ObjectReference source, int index)
         return false
     endif
     ObjectReference original = Game.GetForm(refID) as ObjectReference
-    return original && (original.IsQuestItem() || GardenOfEden.IsCrimeToActivate(original))
+    return original && (original.IsQuestItem() || CrimeBlocked(original))
 EndFunction
 
 ; Inspect all instances before a single engine-managed transfer. RemoveItem
 ; selects by base form, so a mixed group must not include a protected stack.
 int Function MoveInventoryItem(ObjectReference source, Form item, int quantity, bool partial = false, int reserve = 0)
+    if ALE_Batch.ProtectedLoot(item)
+        return 0
+    endif
     int formID = item.GetFormID()
     int[] indices = GardenOfEden.GetItemIndexesByFormID(source, formID)
     int i = indices.Length
     if i == 0
+        if quantity == -1 && source.GetItemCount(item) <= 0
+            return 0
+        endif
         sourceFailed = true
         Stage("missing inventory index source=" + source + " item=" + item)
         return 0
@@ -1014,7 +1617,9 @@ int Function MoveInventoryItem(ObjectReference source, Form item, int quantity, 
         return 0
     endif
     int available = source.GetItemCount(item) - reserve
-    if available < quantity
+    ; -1 requests all remaining stock after checking each instance.
+    ; Harvest and partial transfers always pass an explicit upper bound.
+    if quantity == -1 || available < quantity
         quantity = available
     endif
     if quantity <= 0
@@ -1029,6 +1634,7 @@ int Function MoveInventoryItem(ObjectReference source, Form item, int quantity, 
         if !partial && moved > 0 && moved < quantity && remaining > 0 && available - remaining == moved && source != player
             int more = MoveInventoryItem(source, item, quantity - moved, true)
             moved += more
+            Stage("transfer retry source=" + source + " item=" + item + " requested=" + quantity + " totalMoved=" + moved)
         endif
         if moved != quantity
             sourceFailed = true
@@ -1037,28 +1643,59 @@ int Function MoveInventoryItem(ObjectReference source, Form item, int quantity, 
     return moved
 EndFunction
 
+Form[] Function InventoryForms(ObjectReference source)
+    Form[] items = source.GetInventoryItems()
+    if !items.Length && (source.GetBaseObject() as Container)
+        int prepared = ALE_Batch.PrepareInventory(source.GetFormID())
+        if prepared >= 0
+            items = source.GetInventoryItems()
+        endif
+        Stage("inventory prepare source=" + source + " count=" + source.GetItemCount() + " result=" + prepared + " forms=" + items.Length)
+    endif
+    return items
+EndFunction
+
 int Function EmptyInventory(ObjectReference source)
     int total = 0
-    ; Force the engine to materialize previously unopened, leveled inventories.
-    if source.GetItemCount() <= 0
-        sourceEmpty = true
+    ; Fixed stock can still be backed only by the template, despite the
+    ; count being positive. Never add template quantities or reset a list.
+    int reservedID = 0
+    if reservedItem
+        reservedID = reservedItem.GetFormID()
+    endif
+    int[] receipt = ALE_Batch.StoreExcept(source.GetFormID(), bin.GetFormID(), batchTheft, reservedID)
+    if receipt.Length != 4
+        sourceFailed = true
+        Stage("missing inventory receipt source=" + source)
         return 0
     endif
-    Form[] items = source.GetInventoryItems()
-    if items.Length == 0
+    total = receipt[0]
+    nativeStored += total
+    if receipt[1] < 0
         sourceFailed = true
-        Stage("inventory enumeration failed source=" + source)
-        return 0
+        Stage("inventory transfer failed source=" + source + " status=" + receipt[1] + " form=" + receipt[2] + " delta=" + receipt[3])
+        return total
+    elseif receipt[1] > 0
+        return total
+    endif
+    int inventoryCount = source.GetItemCount()
+    if inventoryCount <= 0
+        sourceEmpty = total == 0
+        return total
+    endif
+    Form[] items = InventoryForms(source)
+    if !items.Length
+        sourceFailed = true
+        Stage("inventory enumeration failed source=" + source + " count=" + inventoryCount)
+        return total
     endif
     int n = items.Length
+    inspectedForms += n
     while n > 0
         n -= 1
         Form item = items[n]
         if item && Portable(item)
-            int quantity = source.GetItemCount(item)
-            if quantity > 0
-                total += MoveInventoryItem(source, item, quantity)
-            endif
+            total += MoveInventoryItem(source, item, -1)
         endif
     endwhile
     return total
@@ -1189,7 +1826,17 @@ Event ObjectReference.OnItemAdded(ObjectReference sender, Form item, int count, 
 EndEvent
 
 bool Function HarvestAllowed(ObjectReference plant, Flora base)
-    return plant && !plant.IsDeleted() && !plant.IsDisabled() && plant.GetBaseObject() == base && !plant.IsActivationBlocked() && !plant.IsQuestItem() && !GardenOfEden.IsCrimeToActivate(plant) && !GardenOfEden2.IsHarvested(plant)
+    return SourceReady(plant, base)
+EndFunction
+
+bool Function SourceReady(ObjectReference plant, Form base)
+    if base == eggBase
+        MirelurkHarvestableScript egg = plant as MirelurkHarvestableScript
+        if !egg || egg.GetState() != "Waiting" || plant.IsDestroyed()
+            return false
+        endif
+    endif
+    return plant && !plant.IsDeleted() && !plant.IsDisabled() && plant.GetBaseObject() == base && !plant.IsActivationBlocked() && !plant.IsQuestItem() && !CrimeBlocked(plant) && (base == eggBase || !GardenOfEden2.IsHarvested(plant))
 EndFunction
 
 Function EndHarvestWatch()
@@ -1203,17 +1850,31 @@ Function EndHarvestWatch()
 EndFunction
 
 int Function Harvest(ObjectReference plant, Flora base)
-    if !HarvestAllowed(plant, base)
+    return HarvestSource(plant, base)
+EndFunction
+
+int Function HarvestSource(ObjectReference plant, Form base)
+    if !SourceReady(plant, base)
         return 0
     endif
-    Form crop = GardenOfEden2.GetProduceForm(base)
+    Form crop
+    if base == eggBase
+        crop = (plant as MirelurkHarvestableScript).MirelurkEgg
+        if !crop
+            Stage("ERROR missing egg reward source=" + plant)
+            sourceFailed = true
+            return 0
+        endif
+    else
+        crop = GardenOfEden2.GetProduceForm(base as Flora)
+    endif
     Form[] products
     if crop
         products = HarvestProducts(crop)
     endif
     if !products || products.Length == 0
         ; Script-only flora can still grant perks. Never guess at backpack contents.
-        if HarvestAllowed(plant, base)
+        if SourceReady(plant, base)
             bool scriptAccepted = plant.Activate(player, false)
             sourceFailed = true
             string plantName1145 = base.GetName()
@@ -1258,7 +1919,7 @@ int Function Harvest(ObjectReference plant, Flora base)
         Stage("harvest registration failed plant=" + plant)
         return 0
     endif
-    if !HarvestAllowed(plant, base)
+    if !SourceReady(plant, base)
         EndHarvestWatch()
         return 0
     endif
@@ -1298,13 +1959,18 @@ int Function Harvest(ObjectReference plant, Flora base)
         endif
     endwhile
     EndHarvestWatch()
+    if base == eggBase && !plant.IsDisabled()
+        Stage("egg activation unconfirmed source=" + plant + " accepted=" + accepted)
+        sourceFailed = true
+        return 0
+    endif
     if !received || packPending || quiet < 2
         sourceFailed = true
         string plantName1223 = base.GetName()
         lastHarvestFailure = plantName1223 + "，采摘奖励尚未确认，未转移"
         lastHarvestFailureEN = plantName1223 + " — reward unconfirmed. Nothing transferred."
         lastHarvestFailureRU = plantName1223 + " — награда не подтверждена. Ничего не перемещено."
-        Stage("harvest unsettled plant=" + plant + " crop=" + crop + " activated=" + accepted + " harvested=" + GardenOfEden2.IsHarvested(plant) + " events=" + events + " packPending=" + packPending + " polls=" + polls)
+        Stage("harvest unsettled plant=" + plant + " crop=" + crop + " activated=" + accepted + " events=" + events + " packPending=" + packPending + " polls=" + polls)
         return 0
     endif
     int total = 0
@@ -1316,6 +1982,9 @@ int Function Harvest(ObjectReference plant, Flora base)
             int gained = player.GetItemCount(item) - reserve
             if gained > harvestAdded[i]
                 gained = harvestAdded[i]
+            endif
+            if base == eggBase && gained > 1
+                gained = 1
             endif
             int moved = 0
             if gained > 0
@@ -1350,8 +2019,8 @@ Function Arrange()
         Debug.Notification(TextFor("眼球机正在集中搬运尸体", "Eyebot is already gathering bodies", "Глазобот уже собирает тела"))
         return
     endif
-    if F4SE.GetPluginVersion("ALE_Batch") < 12
-        Debug.MessageBox(TextFor("眼球机批处理插件未加载，无法搬运尸体", "Cannot gather bodies. ALE_Batch.dll v12 required.", "Для сбора тел нужна ALE_Batch.dll v12."))
+    if F4SE.GetPluginVersion("ALE_Batch") < 14
+        Debug.MessageBox(TextFor("眼球机批处理插件未加载，无法搬运尸体", "Cannot gather bodies. ALE_Batch.dll v14 required.", "Для сбора тел нужна ALE_Batch.dll v14."))
         return
     endif
     Cell area = player.GetParentCell()
@@ -1583,6 +2252,10 @@ Function RunBatch(Cell area, int request)
     if request != arrangementID
         return
     endif
+    ; Notify once even if position sampling fails. The extension checks each
+    ; actor's current eligibility; only placement history depends on slots.
+    PublishBatch(moved, request, -1, None, false)
+    Stage("gathered event id=" + request + " candidates=" + moved.Length)
     if !early || early.Length != 9
         Stage("batch early observation interrupted id=" + request)
         Debug.Notification(TextFor("搬运后首次位置读取中断", "Initial position check interrupted", "Первая проверка позиций прервана"))
@@ -1596,27 +2269,30 @@ Function RunBatch(Cell area, int request)
     if request != arrangementID
         return
     endif
-    if !stable || stable.Length < 9 || stable.Length != 9 + stable[0]
+    if !stable || stable.Length < 9 || stable.Length != 9 + stable[0] || stable[0] > moved.Length
         Stage("batch final observation interrupted id=" + request)
         Debug.Notification(TextFor("搬运后最终位置读取中断", "Final position check interrupted", "Итоговая проверка позиций прервана"))
         return
     endif
-    ; Off-site failures must not become automatic loot departures.
+    ; Only confirmed slots enter the placement history.
+    int endSlots = 9 + stable[0]
+    ObjectReference[] arrived = new ObjectReference[0]
     if stable[0] == moved.Length
-        gatheredBodies = MergeRefs(gatheredBodies, moved)
-    elseif stable[0] > 0
-        ObjectReference[] arrived = new ObjectReference[0]
+        arrived = moved
+    else
         int index = 9
-        while index < stable.Length
-            arrived.Add(moved[stable[index]])
+        while index < endSlots
+            arrived = IncludeRef(arrived, moved[stable[index]])
             index += 1
         endwhile
-        if request != arrangementID
-            return
-        endif
+    endif
+    if request != arrangementID
+        return
+    endif
+    if arrived.Length
         gatheredBodies = MergeRefs(gatheredBodies, arrived)
     endif
-    Stage("batch complete id=" + request + " found=" + moved.Length + " kept=" + stable[2] + " early=" + early[0] + " stable=" + stable[0] + " nearby=" + stable[1] + " unloaded=" + stable[3] + " modelAway=" + stable[4] + " drift=" + stable[5] + " away=" + stable[6] + " invalid=" + stable[7] + " moveSeconds=" + elapsed + " reportSeconds=" + (Utility.GetCurrentRealTime() - started))
+    Stage("batch complete id=" + request + " found=" + moved.Length + " kept=" + stable[2] + " early=" + early[0] + " stable=" + stable[0] + " gatherCandidates=" + moved.Length + " nearby=" + stable[1] + " unloaded=" + stable[3] + " modelAway=" + stable[4] + " drift=" + stable[5] + " away=" + stable[6] + " invalid=" + stable[7] + " moveSeconds=" + elapsed + " reportSeconds=" + (Utility.GetCurrentRealTime() - started))
     if stable[8] != 0
         Stage("batch detail log write failed")
         Debug.Trace("[ALE] AutoLootEyebot-batch.log write failed", 2)
